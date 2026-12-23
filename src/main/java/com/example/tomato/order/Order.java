@@ -35,6 +35,10 @@ public class Order {
     @Column(name = "status", nullable = false, length = 20)
     private OrderStatus status = OrderStatus.PLACED;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "payment_status", nullable = false, length = 20)
+    private PaymentStatus paymentStatus = PaymentStatus.PENDING;
+
     @NotNull
     @DecimalMin("0.00")
     @Column(name = "total_amount", nullable = false, precision = 19, scale = 2)
@@ -42,6 +46,9 @@ public class Order {
 
     @Column(name = "idempotency_key", nullable = false, length = 255)
     private String idempotencyKey;
+
+    @Column(name = "request_hash", length = 64)
+    private String requestHash;
 
     @Column(name = "customer_latitude")
     private Double customerLatitude;
@@ -98,6 +105,22 @@ public class Order {
 
     public void setStatus(OrderStatus status) {
         this.status = status;
+    }
+
+    public PaymentStatus getPaymentStatus() {
+        return paymentStatus;
+    }
+
+    public void setPaymentStatus(PaymentStatus paymentStatus) {
+        this.paymentStatus = paymentStatus;
+    }
+
+    public String getRequestHash() {
+        return requestHash;
+    }
+
+    public void setRequestHash(String requestHash) {
+        this.requestHash = requestHash;
     }
 
     public BigDecimal getTotalAmount() {

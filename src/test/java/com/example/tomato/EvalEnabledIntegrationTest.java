@@ -1,6 +1,10 @@
 package com.example.tomato;
 
+import com.example.tomato.auth.JwtService;
+import com.example.tomato.auth.SecurityUtils;
+import com.example.tomato.restaurant.Restaurant;
 import com.example.tomato.restaurant.RestaurantRepository;
+import com.example.tomato.rider.Rider;
 import com.example.tomato.rider.RiderRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,6 +21,7 @@ import org.springframework.web.context.WebApplicationContext;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -92,6 +97,44 @@ class EvalEnabledIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(jsonPath("$.riders.length()").value(100))
                 .andExpect(jsonPath("$.restaurants.length()").value(5))
                 .andExpect(jsonPath("$.customers.length()").value(10));
+    }
+
+    @Test
+    void evalActors_profileIdsDifferFromJwtSubject_andOwnershipHelpersWork() throws Exception {
+        String body = """
+                {"riders":1,"restaurants":1,"customers":1,"near":{"lat":18.5204,"lng":73.8567},"rider_capacity":2}
+                """;
+
+        String responseJson = mockMvc.perform(post("/api/eval/actors")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+
+        String riderIdStr = responseJson.replaceAll(".*\"riders\":\\[\\{\"id\":\"([^\"]+)\".*", "$1");
+        String riderToken = responseJson.replaceAll(".*\"riders\":\\[\\{\"id\":\"[^\"]+\",\"token\":\"([^\"]+)\".*", "$1");
+        String restIdStr = responseJson.replaceAll(".*\"restaurants\":\\[\\{\"id\":\"([^\"]+)\".*", "$1");
+        String restToken = responseJson.replaceAll(".*\"restaurants\":\\[\\{\"id\":\"[^\"]+\",\"token\":\"([^\"]+)\".*", "$1");
+
+        JwtService jwtService = new JwtService("test-jwt-secret-for-integration-tests-only", 86400000L);
+        UUID riderJwtUserId = jwtService.parseAndValidate(riderToken).userId();
+        UUID restJwtUserId = jwtService.parseAndValidate(restToken).userId();
+
+        Rider rider = riderRepository.findById(UUID.fromString(riderIdStr)).orElseThrow();
+        Restaurant restaurant = restaurantRepository.findById(UUID.fromString(restIdStr)).orElseThrow();
+
+        // Profile IDs differ from User IDs
+        assertThat(rider.getId()).isNotEqualTo(riderJwtUserId);
+        assertThat(rider.getUser().getId()).isEqualTo(riderJwtUserId);
+        assertThat(restaurant.getId()).isNotEqualTo(restJwtUserId);
+        assertThat(restaurant.getUser().getId()).isEqualTo(restJwtUserId);
+
+        // Production secret validation rejects known dev secret
+        assertThatThrownBy(() -> {
+            var env = new org.springframework.mock.env.MockEnvironment()
+                    .withProperty("jwt.require-strong-secret", "true");
+            new JwtService("change-me-dev-only", 86400000L, env);
+        }).isInstanceOf(IllegalStateException.class);
     }
 
     @Test

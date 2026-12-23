@@ -8,7 +8,10 @@ import com.nimbusds.jose.crypto.MACSigner;
 import com.nimbusds.jose.crypto.MACVerifier;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.stereotype.Service;
 
@@ -18,22 +21,46 @@ import java.security.NoSuchAlgorithmException;
 import java.text.ParseException;
 import java.time.Instant;
 import java.util.Date;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
 public class JwtService {
 
+    private static final Set<String> KNOWN_DEV_SECRETS = Set.of(
+            "change-me-dev-only",
+            "change-me-dev-only-jwt-secret-must-be-replaced-in-production"
+    );
+
     private final byte[] signingKey;
     private final long expirationMs;
 
+    @Autowired
     public JwtService(
             @Value("${jwt.secret}") String secret,
-            @Value("${jwt.expiration:86400000}") long expirationMs) {
+            @Value("${jwt.expiration:86400000}") long expirationMs,
+            Environment environment) {
         if (secret == null || secret.isBlank()) {
             throw new IllegalStateException("JWT_SECRET must not be blank");
         }
+        boolean strict = environment != null && (
+                environment.acceptsProfiles(Profiles.of("prod"))
+                        || Boolean.parseBoolean(environment.getProperty("jwt.require-strong-secret", "false"))
+        );
+        if (strict) {
+            if (KNOWN_DEV_SECRETS.contains(secret.trim())) {
+                throw new IllegalStateException("Production requires a non-default JWT_SECRET");
+            }
+            if (secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+                throw new IllegalStateException("Production JWT_SECRET must be at least 32 bytes");
+            }
+        }
         this.signingKey = deriveKey(secret);
         this.expirationMs = expirationMs;
+    }
+
+    public JwtService(String secret, long expirationMs) {
+        this(secret, expirationMs, null);
     }
 
     public String generateToken(User user) {
@@ -60,6 +87,9 @@ public class JwtService {
     public AuthenticatedUser parseAndValidate(String token) {
         try {
             SignedJWT signedJWT = SignedJWT.parse(token);
+            if (!JWSAlgorithm.HS256.equals(signedJWT.getHeader().getAlgorithm())) {
+                throw new BadCredentialsException("Unsupported JWT algorithm");
+            }
             if (!signedJWT.verify(new MACVerifier(signingKey))) {
                 throw new BadCredentialsException("Invalid JWT signature");
             }

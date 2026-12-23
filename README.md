@@ -1,28 +1,28 @@
 # Tomato Live: Order Dispatch and Live Tracking Backend
 
 ## Overview
-Backend service for the Tomato Live platform, handling authentication, order management, rider dispatch, live tracking, payments, and AI support.
+Backend service for the Tomato Live platform, handling authentication, order management, payment webhooks, rider location ingestion, and (upcoming) rider dispatch, live tracking, and AI support.
 
 ## Technology Stack
 - **Java 21** with **Spring Boot 4.1.3**
-- **Spring Web**, **Spring Security**, **Spring Data JPA**, **Jakarta Bean Validation**
+- **Spring Web**, **Spring Security**, **Spring Data JPA**, **Spring Data Redis**, **Jakarta Bean Validation**
 - **PostgreSQL 15** with **Flyway** schema management (`tomato` schema)
-- **Redis 7** (GEO + Streams) for locations and dispatch
+- **Redis 7** (GEO + Sorted Sets + Lua) for rider locations
 - **Nimbus JOSE+JWT** (`10.5`) for stateless HS256 JWT authentication
 - **springdoc-openapi** (`3.1.1`) for Swagger UI (`/docs`) and OpenAPI (`/v3/api-docs`)
-- **JUnit 5 + Testcontainers** (real PostgreSQL) for integration testing
+- **JUnit 5 + Testcontainers** (real PostgreSQL 15 and Redis 7) for integration testing
 
 ## Architecture Modules
-- `auth` - JWT authentication, BCrypt password hashing, role-based authorization, ownership helpers
-- `common` - Global exception handler and standardized JSON error responses
+- `auth` - Stateless JWT authentication, BCrypt password hashing, roles, ownership helpers (`SecurityUtils`)
+- `common` - Global exception handler and standardized JSON error format (`{"code","message","details"}`)
 - `config` - OpenAPI / Swagger configuration
 - `eval` - Competition actor seeding endpoint (active only when `EVAL_MODE=true`)
 - `health` - Health check endpoint (`GET /health`)
-- `order` - Order entities, status history, and repositories
-- `rider` - Rider entity and capacity-aware repository
+- `order` - Order creation (idempotent), retrieval, state machine, `OrderReadyEvent`
+- `payment` - Signed HMAC-SHA256 payment webhook (`POST /api/payments/webhook`)
+- `rider` - Rider entity, capacity queries, Redis GEO + last-seen location ingestion & nearest-rider search
 - `restaurant` - Restaurant entity and repository
-- `dispatch` - Dispatch offer entity and repository
-- `payment` - Payment event entity and repository
+- `dispatch` - Dispatch offer entity and repository (worker planned in M4)
 
 ## Local Setup
 
@@ -30,6 +30,7 @@ Backend service for the Tomato Live platform, handling authentication, order man
 - Java 21 JDK
 - Maven 3.9+
 - Docker & Docker Compose
+- Python 3 (optional, for `scripts/mock_payment.py`)
 
 ### Environment Variables
 Copy `.env.example` to `.env` and configure values (`.env` is git-ignored):
@@ -42,30 +43,19 @@ Copy `.env.example` to `.env` and configure values (`.env` is git-ignored):
 | `POSTGRES_PASSWORD` | PostgreSQL password | `postgres_password` |
 | `REDIS_HOST` | Redis hostname | `localhost` |
 | `REDIS_PORT` | Redis port | `6379` |
-| `JWT_SECRET` | Secret used to sign HS256 JWTs | `change-me-dev-only` |
+| `JWT_SECRET` | Secret used to sign HS256 JWTs (>= 32 bytes in prod) | `change-me-dev-only` |
 | `JWT_EXPIRATION` | JWT expiration in milliseconds | `86400000` (24h) |
-| `PAYMENT_WEBHOOK_SECRET` | HMAC secret for payment webhooks | `change-me-dev-only` |
+| `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 secret for payment webhooks | `change-me-dev-only` |
+| `WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` | Allowed webhook timestamp skew (seconds) | `300` |
+| `DISPATCH_SEARCH_RADIUS_KM` | Default rider search radius (km) | `5.0` |
 | `EVAL_MODE` | Enable `POST /api/eval/actors` (`true`/`false`) | `false` |
 
 ### Docker Commands
 ```bash
-# Validate compose file
 docker compose config --quiet
-
-# Build and start PostgreSQL, Redis, and the application
 docker compose up -d --build
-
-# Check container status
 docker compose ps -a
-
-# View application logs
 docker compose logs --tail=100 app
-```
-
-### Local Run (without app container)
-```bash
-docker compose up -d postgres redis
-mvn spring-boot:run
 ```
 
 ## API Endpoints
@@ -75,30 +65,70 @@ mvn spring-boot:run
 - `GET /docs` -> Swagger UI (Bearer JWT supported)
 - `GET /v3/api-docs` -> OpenAPI 3 JSON specification
 
-### Authentication
-Register a user (`CUSTOMER`, `RESTAURANT`, or `RIDER`; `ADMIN` is rejected with `403`):
+### M1 — Authentication
+- `POST /api/auth/register` (`CUSTOMER`, `RESTAURANT`, or `RIDER`; `ADMIN` returns `403`)
+- `POST /api/auth/login` -> `{"token","userId","email","role"}`
+- `GET /api/auth/me` (Bearer JWT required)
+
+### M2 — Order Management
+Create order (`CUSTOMER` JWT + `Idempotency-Key` header):
 ```bash
-curl -X POST http://localhost:8080/api/auth/register \
+curl -X POST http://localhost:8080/api/orders \
+  -H "Authorization: Bearer <CUSTOMER_JWT>" \
+  -H "Idempotency-Key: order-req-001" \
   -H "Content-Type: application/json" \
-  -d '{"email":"customer@example.com","password":"Password123!","role":"CUSTOMER"}'
+  -d '{"restaurant_id":"<RESTAURANT_UUID>","total":299.00,"delivery_lat":18.5204,"delivery_lng":73.8567}'
+```
+Response fields: `id`, `status`, `total`, `payment_status`, `customer_id`, `restaurant_id`, `rider_id`, `delivery_lat`, `delivery_lng`, `created_at`, `updated_at`.
+
+Retrieve order (`GET /api/orders/{id}` — owning customer, owning restaurant, assigned rider, or admin):
+```bash
+curl http://localhost:8080/api/orders/<ORDER_UUID> \
+  -H "Authorization: Bearer <JWT>"
 ```
 
-Login:
+Transition order status (`POST /api/orders/{id}/status`):
 ```bash
-curl -X POST http://localhost:8080/api/auth/login \
+curl -X POST http://localhost:8080/api/orders/<ORDER_UUID>/status \
+  -H "Authorization: Bearer <RESTAURANT_JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"email":"customer@example.com","password":"Password123!"}'
+  -d '{"status":"ACCEPTED"}'
 ```
 
-Verify current identity:
+**State Transition & Cancellation Rules:**
+- Happy path: `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`
+- `PLACED -> ACCEPTED`: owning `RESTAURANT` or `ADMIN`; requires `payment_status = SUCCEEDED` (otherwise `409`).
+- `ACCEPTED -> READY`: owning `RESTAURANT` or `ADMIN`; publishes `OrderReadyEvent` for post-commit dispatch.
+- `READY -> PICKED_UP`: assigned `RIDER` or `ADMIN`; requires an assigned rider.
+- `PICKED_UP -> DELIVERED`: assigned `RIDER` or `ADMIN`; releases rider capacity.
+- Cancellation (design assumption): `CUSTOMER` may cancel while `PLACED`; owning `RESTAURANT` or `ADMIN` may cancel before `PICKED_UP` (`PLACED`, `ACCEPTED`, `READY`). Cancellation after `PICKED_UP` is rejected (`409`). `DELIVERED` and `CANCELLED` are terminal.
+
+### M6 — Signed Payment Webhook
+- `POST /api/payments/webhook` (public endpoint authenticated via `X-Signature`)
+- Header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, "<t>.<raw body>")>`
+- Security: raw-body HMAC verification before JSON parsing, constant-time `MessageDigest.isEqual`, 300s timestamp tolerance, `BigDecimal.compareTo` amount check, unique `event_id` replay/conflict handling.
+
+Mock payment provider:
 ```bash
-curl http://localhost:8080/api/auth/me \
-  -H "Authorization: Bearer <JWT_TOKEN>"
+PAYMENT_WEBHOOK_SECRET=change-me-dev-only python scripts/mock_payment.py \
+  --base-url http://localhost:8080 \
+  --order-id <ORDER_UUID> \
+  --amount 299.00
 ```
+
+### M3 — Rider Locations (Redis)
+Update rider location (`RIDER` JWT matching rider profile owner):
+```bash
+curl -X POST http://localhost:8080/api/riders/<RIDER_UUID>/location \
+  -H "Authorization: Bearer <RIDER_JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{"lat":18.5204,"lng":73.8567}'
+```
+- Redis keys: `riders:locations` (GEO) and `riders:last_seen` (ZSET with server epoch ms), updated atomically via Lua script.
+- Online threshold: `< 60` seconds since last ping (`>= 60s` is offline).
+- Nearest eligible search: `GEOSEARCH` (default `5.0` km, sorted ascending) filtered by online status and PostgreSQL rider capacity (`active_orders < capacity`).
 
 ### Evaluation Actors (`EVAL_MODE=true` only)
-> **Security Note:** `POST /api/eval/actors` is disabled by default (`EVAL_MODE=false`, returning `404`). Only enable `EVAL_MODE=true` in isolated competition/evaluation environments, as it allows unauthenticated creation of seeded rider, restaurant, and customer accounts with valid JWTs.
-
 ```bash
 curl -X POST http://localhost:8080/api/eval/actors \
   -H "Content-Type: application/json" \
@@ -109,28 +139,24 @@ curl -X POST http://localhost:8080/api/eval/actors \
 ```bash
 mvn clean verify
 ```
-All integration tests run against a real PostgreSQL 15 container via Testcontainers.
+All integration tests run against real PostgreSQL 15 and Redis 7 containers via Testcontainers.
 
-## Current Feature Status
+## Feature Status
 
-| Feature | Status |
-|---------|--------|
-| Skeleton & project structure | ✅ Complete |
-| Docker Compose & environment config | ✅ Complete |
-| Flyway schema & JPA validation (`tomato` schema) | ✅ Complete |
-| JWT authentication, BCrypt, roles, ownership helpers | ✅ Complete |
-| Global exception handling & Bean Validation | ✅ Complete |
-| Evaluation actors endpoint (`EVAL_MODE=true`) | ✅ Complete |
-| Swagger UI (`/docs`) & OpenAPI (`/v3/api-docs`) | ✅ Complete |
-| Order lifecycle (CRUD + state machine) | ⏳ Pending (M2) |
-| Rider location tracking & dispatch worker | ⏳ Pending (M2/M3) |
-| SSE tracking & payment webhook | ⏳ Pending (M3) |
-| AI support endpoint | ⏳ Pending (M4) |
+| Requirement | Module | Status |
+|-------------|--------|--------|
+| M1 | Authentication (JWT, BCrypt, roles, ownership, eval actors) | ✅ Complete |
+| M2 | Order state machine & idempotent creation | ✅ Complete |
+| M3 | Rider locations (Redis GEO + ZSET + nearest search) | ✅ Complete |
+| M4 | Dispatch worker & offer acceptance | ❌ Not yet |
+| M5 | Live tracking (SSE + ETA) | ❌ Not yet |
+| M6 | Payments (HMAC-SHA256 signed webhook) | ✅ Complete |
+| M7 | AI support | ❌ Not yet |
 
 ## AI Usage Log
 
 | Date | Task | AI Tool Used |
 |------|------|--------------|
-| 2025-12-21 | Initial project setup, pom.xml, docker-compose, application.properties | Cursor/Claude |
-| 2025-12-21 | .env.example, README.md creation | Cursor/Claude |
-| 2026-12-22 | Fixed RiderRepository/PaymentEvent/timezone issues; implemented M1 JWT auth, global error handling, eval actors endpoint, OpenAPI docs, and Testcontainers integration tests | Antigravity |
+| 2026-12-21 | Initial project setup, pom.xml, docker-compose, V1 schema, entities | Cursor/Claude |
+| 2026-12-22 | Fixed RiderRepository/PaymentEvent/timezone; implemented M1 JWT auth, error handling, eval actors, OpenAPI | Antigravity |
+| 2026-12-23 | Code review fixes, V2 migration, M2 order state machine, M6 signed webhook, M3 Redis rider locations, tests & docs | Antigravity |
