@@ -45,8 +45,18 @@ services:
       - JWT_EXPIRATION=${JWT_EXPIRATION:-86400000}
       - PAYMENT_WEBHOOK_SECRET=${PAYMENT_WEBHOOK_SECRET:-change-me-dev-only}
       - EVAL_MODE=${EVAL_MODE:-false}
+      - ADMIN_SEED_ENABLED=${ADMIN_SEED_ENABLED:-false}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-default}
     ports:
       - "${SERVER_PORT:-8080}:${SERVER_PORT:-8080}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:${SERVER_PORT:-8080}/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
 
 volumes:
   postgres_data:

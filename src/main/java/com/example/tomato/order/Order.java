@@ -56,6 +56,12 @@ public class Order {
     @Column(name = "customer_longitude")
     private Double customerLongitude;
 
+    @Column(name = "dispatch_cycle", nullable = false)
+    private Integer dispatchCycle = 1;
+
+    @Column(name = "next_dispatch_at")
+    private OffsetDateTime nextDispatchAt;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private OffsetDateTime createdAt;
 
@@ -153,6 +159,22 @@ public class Order {
 
     public void setCustomerLongitude(Double customerLongitude) {
         this.customerLongitude = customerLongitude;
+    }
+
+    public Integer getDispatchCycle() {
+        return dispatchCycle;
+    }
+
+    public void setDispatchCycle(Integer dispatchCycle) {
+        this.dispatchCycle = dispatchCycle;
+    }
+
+    public OffsetDateTime getNextDispatchAt() {
+        return nextDispatchAt;
+    }
+
+    public void setNextDispatchAt(OffsetDateTime nextDispatchAt) {
+        this.nextDispatchAt = nextDispatchAt;
     }
 
     public OffsetDateTime getCreatedAt() {

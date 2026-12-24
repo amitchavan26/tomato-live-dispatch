@@ -226,4 +226,47 @@ class RiderLocationIntegrationTest extends AbstractIntegrationTest {
         assertThat(afterPing).extracting(RiderCandidate::riderId)
                 .containsExactly(willGoOffline.getId(), nearAvailable.getId(), fartherAvailable.getId());
     }
+
+    @Test
+    void staleCleanup_doesNotDeleteFreshPing_andOlderTimestampCannotOverwriteNewer() throws Exception {
+        Rider staleRider = newRider(2, 0);
+        Rider freshRider = newRider(2, 0);
+
+        Instant t0 = Instant.parse("2026-12-24T10:00:00Z");
+        locationService.setClock(Clock.fixed(t0, ZoneOffset.UTC));
+
+        mockMvc.perform(post("/api/riders/" + staleRider.getId() + "/location")
+                        .header("Authorization", "Bearer " + jwtService.generateToken(staleRider.getUser()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lat\":18.5204,\"lng\":73.8567}"))
+                .andExpect(status().isOk());
+
+        // Advance 61s and have freshRider ping at new coordinates
+        Instant t1 = t0.plusSeconds(61);
+        locationService.setClock(Clock.fixed(t1, ZoneOffset.UTC));
+        mockMvc.perform(post("/api/riders/" + freshRider.getId() + "/location")
+                        .header("Authorization", "Bearer " + jwtService.generateToken(freshRider.getUser()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lat\":18.5300,\"lng\":73.8700}"))
+                .andExpect(status().isOk());
+
+        // Older timestamp ping for freshRider must not overwrite newer coordinates
+        locationService.setClock(Clock.fixed(t0, ZoneOffset.UTC));
+        mockMvc.perform(post("/api/riders/" + freshRider.getId() + "/location")
+                        .header("Authorization", "Bearer " + jwtService.generateToken(freshRider.getUser()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lat\":18.1111,\"lng\":73.1111}"))
+                .andExpect(status().isOk());
+
+        locationService.setClock(Clock.fixed(t1, ZoneOffset.UTC));
+        RiderLocationResponse freshLatest = locationService.getLatestLocation(freshRider.getId()).orElseThrow();
+        assertThat(freshLatest.lat()).isCloseTo(18.5300, org.assertj.core.data.Offset.offset(0.0001));
+        assertThat(freshLatest.updatedAtEpochMs()).isEqualTo(t1.toEpochMilli());
+
+        // Stale cleanup removes only staleRider and preserves freshRider
+        long removed = locationService.removeStaleLocations(10);
+        assertThat(removed).isEqualTo(1);
+        assertThat(locationService.getLatestLocation(staleRider.getId())).isEmpty();
+        assertThat(locationService.getLatestLocation(freshRider.getId())).isPresent();
+    }
 }

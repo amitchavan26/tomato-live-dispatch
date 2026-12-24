@@ -31,9 +31,32 @@ public class RiderLocationService {
 
     private static final DefaultRedisScript<Long> UPSERT_LOCATION_SCRIPT = new DefaultRedisScript<>(
             """
+            local prev = redis.call('ZSCORE', KEYS[2], ARGV[3])
+            if prev and tonumber(prev) > tonumber(ARGV[4]) then
+                return 0
+            end
             redis.call('GEOADD', KEYS[1], ARGV[1], ARGV[2], ARGV[3])
             redis.call('ZADD', KEYS[2], ARGV[4], ARGV[3])
             return 1
+            """,
+            Long.class
+    );
+
+    private static final DefaultRedisScript<Long> REMOVE_STALE_SCRIPT = new DefaultRedisScript<>(
+            """
+            local maxScore = tonumber(ARGV[1])
+            local batchSize = tonumber(ARGV[2])
+            local candidates = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', maxScore, 'LIMIT', 0, batchSize)
+            local removed = 0
+            for _, member in ipairs(candidates) do
+                local current = redis.call('ZSCORE', KEYS[2], member)
+                if current and tonumber(current) <= maxScore then
+                    redis.call('ZREM', KEYS[2], member)
+                    redis.call('ZREM', KEYS[1], member)
+                    removed = removed + 1
+                end
+            end
+            return removed
             """,
             Long.class
     );
@@ -134,17 +157,19 @@ public class RiderLocationService {
     }
 
     public long removeStaleLocations() {
+        return removeStaleLocations(100);
+    }
+
+    public long removeStaleLocations(int batchSize) {
         long maxStaleScore = clock.millis() - ONLINE_TTL_MS;
         try {
-            Set<String> stale = redisTemplate.opsForZSet()
-                    .rangeByScore(LAST_SEEN_KEY, Double.NEGATIVE_INFINITY, maxStaleScore);
-            if (stale == null || stale.isEmpty()) {
-                return 0L;
-            }
-            Object[] members = stale.toArray();
-            redisTemplate.opsForZSet().remove(LAST_SEEN_KEY, members);
-            redisTemplate.opsForZSet().remove(GEO_KEY, members);
-            return stale.size();
+            Long removed = redisTemplate.execute(
+                    REMOVE_STALE_SCRIPT,
+                    List.of(GEO_KEY, LAST_SEEN_KEY),
+                    String.valueOf(maxStaleScore),
+                    String.valueOf(batchSize)
+            );
+            return removed != null ? removed : 0L;
         } catch (DataAccessException ex) {
             throw new ServiceUnavailableException("Location service temporarily unavailable", ex);
         }

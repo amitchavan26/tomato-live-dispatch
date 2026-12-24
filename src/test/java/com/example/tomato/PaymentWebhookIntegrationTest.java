@@ -201,13 +201,13 @@ class PaymentWebhookIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("processed"));
 
-        // Identical replay -> 200 already_processed
+        // Identical replay -> 409 CONFLICT (rejected)
         mockMvc.perform(post("/api/payments/webhook")
                         .header("X-Signature", sign(now, body1))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body1))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("already_processed"));
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CONFLICT"));
 
         // Conflicting reuse of same event ID for order2 -> 409 CONFLICT
         String conflictingBody = webhookBody(eventId, order2.getId(), "200.00");
@@ -250,11 +250,17 @@ class PaymentWebhookIntegrationTest extends AbstractIntegrationTest {
         assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
         go.countDown();
 
+        int okCount = 0;
+        int conflictCount = 0;
         for (Future<Integer> f : futures) {
-            assertThat(f.get(10, TimeUnit.SECONDS)).isEqualTo(200);
+            int code = f.get(10, TimeUnit.SECONDS);
+            if (code == 200) okCount++;
+            else if (code == 409) conflictCount++;
         }
         pool.shutdown();
 
+        assertThat(okCount).isEqualTo(1);
+        assertThat(conflictCount).isEqualTo(threads - 1);
         assertThat(paymentEventRepository.findByEventId(eventId)).isPresent();
         assertThat(orderRepository.findById(order.getId()).orElseThrow().getPaymentStatus())
                 .isEqualTo(PaymentStatus.SUCCEEDED);

@@ -24,4 +24,7 @@ public interface RiderRepository extends JpaRepository<Rider, UUID> {
 
     @Query("SELECT r FROM Rider r WHERE r.id IN :ids AND r.activeOrders < r.capacity")
     List<Rider> findAvailableByIds(@Param("ids") List<UUID> ids);
+
+    @Query("SELECT r.user.id FROM Rider r WHERE r.id = :riderId")
+    Optional<UUID> findOwnerUserIdByRiderId(@Param("riderId") UUID riderId);
 }

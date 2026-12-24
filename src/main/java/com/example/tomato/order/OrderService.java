@@ -7,6 +7,8 @@ import com.example.tomato.auth.UserRepository;
 import com.example.tomato.common.ConflictException;
 import com.example.tomato.common.ForbiddenException;
 import com.example.tomato.common.ResourceNotFoundException;
+import com.example.tomato.dispatch.DispatchOfferRepository;
+import com.example.tomato.dispatch.OfferStatus;
 import com.example.tomato.restaurant.Restaurant;
 import com.example.tomato.restaurant.RestaurantRepository;
 import com.example.tomato.rider.Rider;
@@ -32,6 +34,7 @@ public class OrderService {
     private final UserRepository userRepository;
     private final RestaurantRepository restaurantRepository;
     private final RiderRepository riderRepository;
+    private final DispatchOfferRepository dispatchOfferRepository;
     private final ApplicationEventPublisher eventPublisher;
 
     public OrderService(
@@ -40,12 +43,14 @@ public class OrderService {
             UserRepository userRepository,
             RestaurantRepository restaurantRepository,
             RiderRepository riderRepository,
+            DispatchOfferRepository dispatchOfferRepository,
             ApplicationEventPublisher eventPublisher) {
         this.orderRepository = orderRepository;
         this.historyRepository = historyRepository;
         this.userRepository = userRepository;
         this.restaurantRepository = restaurantRepository;
         this.riderRepository = riderRepository;
+        this.dispatchOfferRepository = dispatchOfferRepository;
         this.eventPublisher = eventPublisher;
     }
 
@@ -125,6 +130,12 @@ public class OrderService {
         OrderStatus current = order.getStatus();
         OrderStatus target = request.status();
 
+        // Always verify authorization before exposing order state/transition errors.
+        if (!canViewOrder(actor, order)) {
+            throw new ForbiddenException("Access denied to order");
+        }
+        authorizeStatusTarget(actor, order, current, target);
+
         if (current == target) {
             throw new ConflictException("Order is already in status " + current);
         }
@@ -137,7 +148,6 @@ public class OrderService {
                 if (current != OrderStatus.PLACED) {
                     throw new ConflictException("Illegal status transition from " + current + " to ACCEPTED");
                 }
-                requireRestaurantOrAdmin(actor, order);
                 if (order.getPaymentStatus() != PaymentStatus.SUCCEEDED) {
                     throw new ConflictException("Payment must succeed before accepting order");
                 }
@@ -146,13 +156,11 @@ public class OrderService {
                 if (current != OrderStatus.ACCEPTED) {
                     throw new ConflictException("Illegal status transition from " + current + " to READY");
                 }
-                requireRestaurantOrAdmin(actor, order);
             }
             case PICKED_UP -> {
                 if (current != OrderStatus.READY) {
                     throw new ConflictException("Illegal status transition from " + current + " to PICKED_UP");
                 }
-                requireAssignedRiderOrAdmin(actor, order);
                 if (order.getRider() == null) {
                     throw new ConflictException("Order must have an assigned rider before pickup");
                 }
@@ -161,20 +169,17 @@ public class OrderService {
                 if (current != OrderStatus.PICKED_UP) {
                     throw new ConflictException("Illegal status transition from " + current + " to DELIVERED");
                 }
-                requireAssignedRiderOrAdmin(actor, order);
                 releaseRiderCapacity(order);
+                invalidatePendingOffer(order.getId());
+                order.setNextDispatchAt(null);
             }
             case CANCELLED -> {
                 if (current == OrderStatus.PICKED_UP) {
                     throw new ConflictException("Cannot cancel order after pickup");
                 }
-                if (current == OrderStatus.PLACED) {
-                    requireCustomerRestaurantOrAdmin(actor, order);
-                } else {
-                    // ACCEPTED or READY: only owning restaurant or admin
-                    requireRestaurantOrAdmin(actor, order);
-                }
                 releaseRiderCapacity(order);
+                invalidatePendingOffer(order.getId());
+                order.setNextDispatchAt(null);
             }
             case PLACED -> throw new ConflictException("Illegal status transition to PLACED");
         }
@@ -193,16 +198,47 @@ public class OrderService {
         return OrderResponse.from(order);
     }
 
+    private void authorizeStatusTarget(AuthenticatedUser actor, Order order, OrderStatus current, OrderStatus target) {
+        switch (target) {
+            case ACCEPTED, READY -> requireRestaurantOrAdmin(actor, order);
+            case PICKED_UP, DELIVERED -> requireAssignedRiderOrAdmin(actor, order);
+            case CANCELLED -> {
+                if (current == OrderStatus.PLACED) {
+                    requireCustomerRestaurantOrAdmin(actor, order);
+                } else if (actor.role() == UserRole.CUSTOMER) {
+                    throw new ForbiddenException("Customer can only cancel while order is PLACED");
+                } else if (actor.role() == UserRole.RIDER) {
+                    throw new ForbiddenException("Riders cannot cancel orders");
+                } else {
+                    requireRestaurantOrAdmin(actor, order);
+                }
+            }
+            case PLACED -> {
+                if (actor.role() != UserRole.ADMIN) {
+                    throw new ForbiddenException("Insufficient permissions");
+                }
+            }
+        }
+    }
+
     private void releaseRiderCapacity(Order order) {
         if (order.getRider() == null) {
             return;
         }
         Rider rider = riderRepository.findByIdForUpdate(order.getRider().getId())
                 .orElseThrow(() -> new ResourceNotFoundException("Rider not found"));
-        if (rider.getActiveOrders() > 0) {
-            rider.setActiveOrders(rider.getActiveOrders() - 1);
-            riderRepository.save(rider);
+        if (rider.getActiveOrders() <= 0) {
+            throw new IllegalStateException("Inconsistent rider active_orders (" + rider.getActiveOrders() + ") when releasing capacity for order " + order.getId());
         }
+        rider.setActiveOrders(rider.getActiveOrders() - 1);
+        riderRepository.save(rider);
+    }
+
+    private void invalidatePendingOffer(UUID orderId) {
+        dispatchOfferRepository.findPendingByOrderIdForUpdate(orderId).ifPresent(offer -> {
+            offer.setStatus(OfferStatus.CANCELLED);
+            dispatchOfferRepository.save(offer);
+        });
     }
 
     private static boolean canViewOrder(AuthenticatedUser actor, Order order) {

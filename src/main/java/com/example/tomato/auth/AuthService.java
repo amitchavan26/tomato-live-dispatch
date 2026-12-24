@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Locale;
+import java.util.UUID;
 
 @Service
 public class AuthService {
@@ -50,6 +51,8 @@ public class AuthService {
         String passwordHash = passwordEncoder.encode(request.password());
         User user = userRepository.save(new User(normalizedEmail, passwordHash, request.role()));
 
+        UUID restaurantId = null;
+        UUID riderId = null;
         if (request.role() == UserRole.RESTAURANT) {
             String restaurantName = (request.name() != null && !request.name().isBlank())
                     ? request.name().trim()
@@ -58,14 +61,14 @@ public class AuthService {
             restaurant.setAddress(request.address());
             restaurant.setLatitude(request.latitude());
             restaurant.setLongitude(request.longitude());
-            restaurantRepository.save(restaurant);
+            restaurantId = restaurantRepository.save(restaurant).getId();
         } else if (request.role() == UserRole.RIDER) {
             int capacity = request.capacity() != null ? request.capacity() : 2;
-            riderRepository.save(new Rider(user, capacity));
+            riderId = riderRepository.save(new Rider(user, capacity)).getId();
         }
 
         String token = jwtService.generateToken(user);
-        return new AuthResponse(token, user.getId(), user.getEmail(), user.getRole());
+        return new AuthResponse(token, user.getId(), user.getEmail(), user.getRole(), restaurantId, riderId);
     }
 
     @Transactional(readOnly = true)
@@ -78,7 +81,28 @@ public class AuthService {
             throw new BadCredentialsException("Invalid email or password");
         }
 
+        UUID restaurantId = user.getRole() == UserRole.RESTAURANT
+                ? restaurantRepository.findByUser(user).map(Restaurant::getId).orElse(null)
+                : null;
+        UUID riderId = user.getRole() == UserRole.RIDER
+                ? riderRepository.findByUser(user).map(Rider::getId).orElse(null)
+                : null;
+
         String token = jwtService.generateToken(user);
-        return new AuthResponse(token, user.getId(), user.getEmail(), user.getRole());
+        return new AuthResponse(token, user.getId(), user.getEmail(), user.getRole(), restaurantId, riderId);
+    }
+
+    @Transactional(readOnly = true)
+    public UserIdentityResponse currentIdentity() {
+        AuthenticatedUser actor = SecurityUtils.currentUser();
+        User user = userRepository.findById(actor.userId())
+                .orElseThrow(() -> new BadCredentialsException("Authenticated user not found"));
+        UUID restaurantId = user.getRole() == UserRole.RESTAURANT
+                ? restaurantRepository.findByUser(user).map(Restaurant::getId).orElse(null)
+                : null;
+        UUID riderId = user.getRole() == UserRole.RIDER
+                ? riderRepository.findByUser(user).map(Rider::getId).orElse(null)
+                : null;
+        return new UserIdentityResponse(user.getId(), user.getEmail(), user.getRole(), restaurantId, riderId);
     }
 }

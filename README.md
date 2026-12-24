@@ -1,13 +1,13 @@
 # Tomato Live: Order Dispatch and Live Tracking Backend
 
 ## Overview
-Backend service for the Tomato Live platform, handling authentication, order management, payment webhooks, rider location ingestion, and (upcoming) rider dispatch, live tracking, and AI support.
+Backend service for the Tomato Live platform, handling authentication, order management, payment webhooks, rider location ingestion, asynchronous rider dispatch, and (upcoming) live tracking and AI support.
 
 ## Technology Stack
 - **Java 21** with **Spring Boot 4.1.3**
 - **Spring Web**, **Spring Security**, **Spring Data JPA**, **Spring Data Redis**, **Jakarta Bean Validation**
-- **PostgreSQL 15** with **Flyway** schema management (`tomato` schema)
-- **Redis 7** (GEO + Sorted Sets + Lua) for rider locations
+- **PostgreSQL 15** with **Flyway** schema management (`tomato` schema, V1–V3)
+- **Redis 7** (GEO + Sorted Sets + Streams + Lua) for rider locations and asynchronous dispatch
 - **Nimbus JOSE+JWT** (`10.5`) for stateless HS256 JWT authentication
 - **springdoc-openapi** (`3.1.1`) for Swagger UI (`/docs`) and OpenAPI (`/v3/api-docs`)
 - **JUnit 5 + Testcontainers** (real PostgreSQL 15 and Redis 7) for integration testing
@@ -16,13 +16,13 @@ Backend service for the Tomato Live platform, handling authentication, order man
 - `auth` - Stateless JWT authentication, BCrypt password hashing, roles, ownership helpers (`SecurityUtils`)
 - `common` - Global exception handler and standardized JSON error format (`{"code","message","details"}`)
 - `config` - OpenAPI / Swagger configuration
-- `eval` - Competition actor seeding endpoint (active only when `EVAL_MODE=true`)
+- `eval` - Competition actor seeding endpoint (enabled via `EVAL_MODE=true`)
 - `health` - Health check endpoint (`GET /health`)
-- `order` - Order creation (idempotent), retrieval, state machine, `OrderReadyEvent`
+- `order` - Order creation (idempotent), retrieval, row-locked state machine, `OrderReadyEvent`
 - `payment` - Signed HMAC-SHA256 payment webhook (`POST /api/payments/webhook`)
-- `rider` - Rider entity, capacity queries, Redis GEO + last-seen location ingestion & nearest-rider search
+- `rider` - Rider entity, capacity queries, atomic Redis GEO + last-seen Lua ingestion & nearest-rider search
 - `restaurant` - Restaurant entity and repository
-- `dispatch` - Dispatch offer entity and repository (worker planned in M4)
+- `dispatch` - Redis Streams async dispatch worker, offer creation, 30s expiration sweeper, atomic acceptance, DB recovery
 
 ## Local Setup
 
@@ -48,7 +48,22 @@ Copy `.env.example` to `.env` and configure values (`.env` is git-ignored):
 | `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 secret for payment webhooks | `change-me-dev-only` |
 | `WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` | Allowed webhook timestamp skew (seconds) | `300` |
 | `DISPATCH_SEARCH_RADIUS_KM` | Default rider search radius (km) | `5.0` |
+| `DISPATCH_OFFER_TTL_SECONDS` | Dispatch offer expiration window (seconds) | `30` |
+| `DISPATCH_NO_RIDER_BACKOFF_MS` | Backoff when no eligible riders exist (ms) | `3000` |
+| `DISPATCH_EXPIRATION_POLL_MS` | Offer expiration sweeper interval (ms) | `1000` |
+| `DISPATCH_RECOVERY_POLL_MS` | Unassigned READY order recovery interval (ms) | `3000` |
+| `DISPATCH_RECOVERY_GRACE_MS` | Grace period before recovery re-queues (ms) | `2000` |
+| `DISPATCH_STREAM_KEY` | Redis Stream key for dispatch jobs | `tomato:dispatch:jobs` |
+| `DISPATCH_CONSUMER_GROUP` | Redis Streams consumer group name | `tomato-dispatch-workers` |
+| `DISPATCH_PENDING_CLAIM_IDLE_MS` | Idle time before claiming abandoned PEL messages (ms) | `10000` |
+| `DISPATCH_CONSUMER_ENABLED` | Enable Redis Stream consumer (`true`/`false`) | `true` |
 | `EVAL_MODE` | Enable `POST /api/eval/actors` (`true`/`false`) | `false` |
+| `SPRING_PROFILES_ACTIVE` | Active Spring profile (`default` or `prod`) | `default` |
+
+> **Competition Deployment Note:** Production deployments using `SPRING_PROFILES_ACTIVE=prod` must supply:
+> - `EVAL_MODE=true` (required by competition evaluator; disabled by default)
+> - A strong randomly generated `JWT_SECRET` (>= 32 bytes; known dev placeholders are rejected)
+> - The exact competition-specified `PAYMENT_WEBHOOK_SECRET` via environment configuration
 
 ### Docker Commands
 ```bash
@@ -81,7 +96,7 @@ curl -X POST http://localhost:8080/api/orders \
 ```
 Response fields: `id`, `status`, `total`, `payment_status`, `customer_id`, `restaurant_id`, `rider_id`, `delivery_lat`, `delivery_lng`, `created_at`, `updated_at`.
 
-Retrieve order (`GET /api/orders/{id}` — owning customer, owning restaurant, assigned rider, or admin):
+Retrieve order (`GET /api/orders/{id}`):
 ```bash
 curl http://localhost:8080/api/orders/<ORDER_UUID> \
   -H "Authorization: Bearer <JWT>"
@@ -97,16 +112,16 @@ curl -X POST http://localhost:8080/api/orders/<ORDER_UUID>/status \
 
 **State Transition & Cancellation Rules:**
 - Happy path: `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`
-- `PLACED -> ACCEPTED`: owning `RESTAURANT` or `ADMIN`; requires `payment_status = SUCCEEDED` (otherwise `409`).
-- `ACCEPTED -> READY`: owning `RESTAURANT` or `ADMIN`; publishes `OrderReadyEvent` for post-commit dispatch.
+- `PLACED -> ACCEPTED`: owning `RESTAURANT` or `ADMIN`; requires `payment_status = SUCCEEDED` (`409` otherwise).
+- `ACCEPTED -> READY`: owning `RESTAURANT` or `ADMIN`; publishes `OrderReadyEvent` for post-commit Redis Streams dispatch.
 - `READY -> PICKED_UP`: assigned `RIDER` or `ADMIN`; requires an assigned rider.
-- `PICKED_UP -> DELIVERED`: assigned `RIDER` or `ADMIN`; releases rider capacity.
-- Cancellation (design assumption): `CUSTOMER` may cancel while `PLACED`; owning `RESTAURANT` or `ADMIN` may cancel before `PICKED_UP` (`PLACED`, `ACCEPTED`, `READY`). Cancellation after `PICKED_UP` is rejected (`409`). `DELIVERED` and `CANCELLED` are terminal.
+- `PICKED_UP -> DELIVERED`: assigned `RIDER` or `ADMIN`; decrements rider `active_orders` exactly once.
+- Cancellation: `CUSTOMER` may cancel while `PLACED`; owning `RESTAURANT` or `ADMIN` may cancel before `PICKED_UP`. Invalidates any pending offer and releases active rider capacity if assigned.
 
 ### M6 — Signed Payment Webhook
 - `POST /api/payments/webhook` (public endpoint authenticated via `X-Signature`)
 - Header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, "<t>.<raw body>")>`
-- Security: raw-body HMAC verification before JSON parsing, constant-time `MessageDigest.isEqual`, 300s timestamp tolerance, `BigDecimal.compareTo` amount check, unique `event_id` replay/conflict handling.
+- Security: raw-body HMAC verification before JSON parsing, constant-time `MessageDigest.isEqual`, 300s timestamp tolerance, `BigDecimal.compareTo` amount check, unique `event_id` replay/conflict rejection (`409 CONFLICT` on replayed or conflicting event IDs).
 
 Mock payment provider:
 ```bash
@@ -124,11 +139,52 @@ curl -X POST http://localhost:8080/api/riders/<RIDER_UUID>/location \
   -H "Content-Type: application/json" \
   -d '{"lat":18.5204,"lng":73.8567}'
 ```
-- Redis keys: `riders:locations` (GEO) and `riders:last_seen` (ZSET with server epoch ms), updated atomically via Lua script.
+- Redis keys: `riders:locations` (GEO) and `riders:last_seen` (ZSET with server epoch ms), updated atomically via Lua script (ignoring out-of-order older timestamps).
 - Online threshold: `< 60` seconds since last ping (`>= 60s` is offline).
-- Nearest eligible search: `GEOSEARCH` (default `5.0` km, sorted ascending) filtered by online status and PostgreSQL rider capacity (`active_orders < capacity`).
+- Stale cleanup: atomic Lua script validates `last_seen` before bounded `ZREM` from both keys.
 
-### Evaluation Actors (`EVAL_MODE=true` only)
+### M4 — Asynchronous Dispatch & Rider Offers
+Retrieve active pending offers (`RIDER` JWT matching rider profile owner):
+```bash
+curl http://localhost:8080/api/riders/<RIDER_UUID>/offers \
+  -H "Authorization: Bearer <RIDER_JWT>"
+```
+Response:
+```json
+{
+  "offers": [
+    {
+      "offer_id": "550e8400-e29b-41d4-a716-446655440000",
+      "order_id": "660e8400-e29b-41d4-a716-446655440000",
+      "expires_at": "2026-12-24T12:00:30Z"
+    }
+  ]
+}
+```
+
+Accept an offer (`RIDER` JWT matching rider profile owner):
+```bash
+curl -X POST http://localhost:8080/api/riders/<RIDER_UUID>/offers/<OFFER_UUID>/accept \
+  -H "Authorization: Bearer <RIDER_JWT>"
+```
+Response:
+```json
+{
+  "offer_id": "550e8400-e29b-41d4-a716-446655440000",
+  "order_id": "660e8400-e29b-41d4-a716-446655440000",
+  "rider_id": "770e8400-e29b-41d4-a716-446655440000",
+  "offer_status": "ACCEPTED",
+  "order_status": "READY"
+}
+```
+
+**Background Worker & Expiration Behavior:**
+- Marking an order `READY` emits `OrderReadyEvent`, published to Redis Stream `tomato:dispatch:jobs` via `@TransactionalEventListener(AFTER_COMMIT)`.
+- `DispatchStreamConsumer` reads via `XREADGROUP` (`tomato-dispatch-workers`), invokes `DispatchService.dispatchOrder` transactionally, and acknowledges (`XACK`) only after commit.
+- Offers expire after `30` seconds (`expires_at`). `acceptOffer` enforces the exact expiration boundary itself (`409` when `now >= expires_at`), and `OfferExpirationService` sweeps expired `PENDING` offers, marks them `EXPIRED`, and re-queues the order after commit for the next eligible rider.
+- `DispatchRecoveryService` periodically reconciles `READY` unassigned orders without a valid `PENDING` offer (covering Redis outages, consumer crashes, and no-rider backoff retries).
+
+### Evaluation Actors (`EVAL_MODE=true`)
 ```bash
 curl -X POST http://localhost:8080/api/eval/actors \
   -H "Content-Type: application/json" \
@@ -137,9 +193,15 @@ curl -X POST http://localhost:8080/api/eval/actors \
 
 ## Running Tests
 ```bash
+# Run all integration & concurrency tests (PostgreSQL 15 + Redis 7 via Testcontainers)
 mvn clean verify
+
+# Run G1 dispatch concurrency tests only
+mvn test -Dtest=DispatchIntegrationTest
+
+# Run 25-order end-to-end HTTP dispatch load test
+mvn test -Dtest=DispatchLoadIntegrationTest
 ```
-All integration tests run against real PostgreSQL 15 and Redis 7 containers via Testcontainers.
 
 ## Feature Status
 
@@ -147,10 +209,10 @@ All integration tests run against real PostgreSQL 15 and Redis 7 containers via 
 |-------------|--------|--------|
 | M1 | Authentication (JWT, BCrypt, roles, ownership, eval actors) | ✅ Complete |
 | M2 | Order state machine & idempotent creation | ✅ Complete |
-| M3 | Rider locations (Redis GEO + ZSET + nearest search) | ✅ Complete |
-| M4 | Dispatch worker & offer acceptance | ❌ Not yet |
+| M3 | Rider locations (Redis GEO + ZSET + Lua cleanup + nearest search) | ✅ Complete |
+| M4 | Asynchronous dispatch (Redis Streams, 30s expiry, atomic accept, recovery) | ✅ Complete |
 | M5 | Live tracking (SSE + ETA) | ❌ Not yet |
-| M6 | Payments (HMAC-SHA256 signed webhook) | ✅ Complete |
+| M6 | Payments (HMAC-SHA256 signed webhook, 409 replay rejection) | ✅ Complete |
 | M7 | AI support | ❌ Not yet |
 
 ## AI Usage Log
@@ -160,3 +222,4 @@ All integration tests run against real PostgreSQL 15 and Redis 7 containers via 
 | 2026-12-21 | Initial project setup, pom.xml, docker-compose, V1 schema, entities | Cursor/Claude |
 | 2026-12-22 | Fixed RiderRepository/PaymentEvent/timezone; implemented M1 JWT auth, error handling, eval actors, OpenAPI | Antigravity |
 | 2026-12-23 | Code review fixes, V2 migration, M2 order state machine, M6 signed webhook, M3 Redis rider locations, tests & docs | Antigravity |
+| 2026-12-24 | Review fixes (409 webhook replay, atomic Redis stale cleanup, auth ordering, prod eval flag), V3 migration, M4 Redis Streams dispatch engine, G1 concurrency & load tests | Antigravity |

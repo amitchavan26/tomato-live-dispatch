@@ -4,5 +4,6 @@ public enum OfferStatus {
     PENDING,
     ACCEPTED,
     EXPIRED,
-    REJECTED
+    REJECTED,
+    CANCELLED
 }

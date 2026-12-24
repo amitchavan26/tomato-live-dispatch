@@ -49,11 +49,11 @@ public class PaymentWebhookController {
                             description = "HMAC-SHA256 signature header", example = "t=1766500000,v1=0123456789abcdef...")
             },
             responses = {
-                    @ApiResponse(responseCode = "200", description = "Webhook processed or idempotently replayed"),
+                    @ApiResponse(responseCode = "200", description = "Webhook processed"),
                     @ApiResponse(responseCode = "400", description = "Malformed JSON or validation error", content = @Content(schema = @Schema(implementation = ErrorResponse.class))),
                     @ApiResponse(responseCode = "401", description = "Missing, expired, or invalid X-Signature", content = @Content(schema = @Schema(implementation = ErrorResponse.class))),
                     @ApiResponse(responseCode = "404", description = "Order not found", content = @Content(schema = @Schema(implementation = ErrorResponse.class))),
-                    @ApiResponse(responseCode = "409", description = "Amount mismatch, cancelled order, or conflicting event ID", content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
+                    @ApiResponse(responseCode = "409", description = "Replayed event ID, conflicting event ID, amount mismatch, or cancelled order", content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
             }
     )
     public ResponseEntity<PaymentWebhookResponse> handleWebhook(

@@ -61,7 +61,7 @@ public class AuthController {
                     @ApiResponse(responseCode = "401", description = "Unauthorized", content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
             }
     )
-    public ResponseEntity<AuthenticatedUser> me() {
-        return ResponseEntity.ok(SecurityUtils.currentUser());
+    public ResponseEntity<UserIdentityResponse> me() {
+        return ResponseEntity.ok(authService.currentIdentity());
     }
 }

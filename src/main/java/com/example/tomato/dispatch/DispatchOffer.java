@@ -27,6 +27,9 @@ public class DispatchOffer {
     @Column(name = "status", nullable = false, length = 20)
     private OfferStatus status = OfferStatus.PENDING;
 
+    @Column(name = "attempt_cycle", nullable = false)
+    private Integer attemptCycle = 1;
+
     @Column(name = "expires_at", nullable = false)
     private OffsetDateTime expiresAt;
 
@@ -39,9 +42,14 @@ public class DispatchOffer {
     protected DispatchOffer() {}
 
     public DispatchOffer(Order order, Rider rider, OffsetDateTime expiresAt) {
+        this(order, rider, expiresAt, 1);
+    }
+
+    public DispatchOffer(Order order, Rider rider, OffsetDateTime expiresAt, int attemptCycle) {
         this.order = order;
         this.rider = rider;
         this.expiresAt = expiresAt;
+        this.attemptCycle = attemptCycle;
     }
 
     public UUID getId() {
@@ -72,6 +80,14 @@ public class DispatchOffer {
         this.status = status;
     }
 
+    public Integer getAttemptCycle() {
+        return attemptCycle;
+    }
+
+    public void setAttemptCycle(Integer attemptCycle) {
+        this.attemptCycle = attemptCycle;
+    }
+
     public OffsetDateTime getExpiresAt() {
         return expiresAt;
     }
@@ -89,7 +105,11 @@ public class DispatchOffer {
     }
 
     public boolean isExpired() {
-        return OffsetDateTime.now().isAfter(expiresAt);
+        return !OffsetDateTime.now().isBefore(expiresAt);
+    }
+
+    public boolean isExpiredAt(OffsetDateTime now) {
+        return !now.isBefore(expiresAt);
     }
 
     @PrePersist

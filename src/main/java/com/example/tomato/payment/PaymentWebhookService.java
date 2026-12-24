@@ -82,6 +82,6 @@ public class PaymentWebhookService {
         if (!sameOrder || !sameAmount || !sameType) {
             throw new ConflictException("Event ID already used with a different payment payload");
         }
-        return new PaymentWebhookResponse("already_processed", existing.getEventId(), existing.getOrder().getId());
+        throw new ConflictException("Payment event has already been processed");
     }
 }
