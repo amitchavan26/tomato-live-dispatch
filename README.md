@@ -223,7 +223,8 @@ curl http://localhost:8080/api/support/ops/orders/<ORDER_UUID>/delay \
   -H "Authorization: Bearer <ADMIN_JWT>"
 ```
 - **Tools (proposed read-only names, bound strictly to authorized `order_id`)**: `get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`.
-- **Grounding & Fallback**: Structured fields (`status`, `eta_minutes`, `delay_reason`) always come from PostgreSQL/Redis backend services. Unconfigured, timed-out, unavailable, or contradictory LLM responses return `source: "FACTUAL_FALLBACK"` with deterministic answers; grounded tool-assisted runs return `source: "AI_TOOL_CALLS"`.
+- **Google Gemini Integration (OpenAI-Compatible Endpoint)**: Configured via `AI_ENABLED=true`, `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`, `AI_API_KEY` (env-only), and `AI_MODEL=gemini-3.5-flash-lite`. [OpenAiCompatibleLlmClient.java](file:///d:/Live%20Projects/tomato-live-dispatch/src/main/java/com/example/tomato/support/OpenAiCompatibleLlmClient.java) preserves `extra_content.google.thought_signature` across multi-turn tool calls and handles timeouts, `429` rate limits, `401`/`403` auth errors, and `5xx` responses cleanly. *(Note: `gemini-helium` was available on the project but repeatedly exceeded 20–30s timeouts or returned 503 high-demand errors; `gemini-3.5-flash-lite` responded in ~1–2s per turn.)*
+- **Grounding & Fallback**: Structured fields (`status`, `eta_minutes`, `delay_reason`) always come from PostgreSQL/Redis backend services. Unconfigured, timed-out, rate-limited, unavailable, or contradictory LLM responses return `source: "FACTUAL_FALLBACK"` with deterministic answers; grounded tool-assisted runs return `source: "AI_TOOL_CALLS"`.
 
 ### Evaluation Actors (`EVAL_MODE=true`)
 ```bash
@@ -242,6 +243,9 @@ mvn test -Dtest=DispatchIntegrationTest
 
 # Run 25-order end-to-end HTTP dispatch load test
 mvn test -Dtest=DispatchLoadIntegrationTest
+
+# Optional live Google Gemini verification (requires AI_ENABLED=true, AI_API_KEY, EVAL_MODE=true on running stack)
+python scripts/test_gemini.py --base-url http://localhost:8080
 ```
 
 ## Feature Status
@@ -254,7 +258,7 @@ mvn test -Dtest=DispatchLoadIntegrationTest
 | M4 | Asynchronous dispatch (Redis Streams, 30s expiry, atomic accept, recovery) | ✅ Complete |
 | M5 | Live tracking (SSE + Haversine ETA) | ✅ Complete |
 | M6 | Payments (HMAC-SHA256 signed webhook, 409 replay rejection) | ✅ Complete |
-| M7 | AI support (4 read-only tools, delay classification, grounded fallback) | ✅ Complete (`FACTUAL_FALLBACK` active when `AI_ENABLED=false`; tool calling verified via mock HTTP provider) |
+| M7 | AI support (4 read-only tools, delay classification, Gemini OpenAI-compat + fallback) | ✅ Complete (`AI_TOOL_CALLS` verified live with Google Gemini `gemini-3.5-flash-lite`; `FACTUAL_FALLBACK` when disabled/unavailable) |
 
 ## AI Usage Log
 
@@ -264,4 +268,4 @@ mvn test -Dtest=DispatchLoadIntegrationTest
 | 2026-12-22 | Fixed RiderRepository/PaymentEvent/timezone; implemented M1 JWT auth, error handling, eval actors, OpenAPI | Antigravity |
 | 2026-12-23 | Code review fixes, V2 migration, M2 order state machine, M6 signed webhook, M3 Redis rider locations, tests & docs | Antigravity |
 | 2026-12-24 | Review fixes (409 webhook replay, atomic Redis stale cleanup, auth ordering, prod eval flag), V3 migration, M4 Redis Streams dispatch engine, G1 concurrency & load tests | Antigravity |
-| 2026-12-25 | M5 SSE live tracking + Haversine ETA, M7 delay classification + OpenAI-compatible tool calling + grounded fallback, unit/integration/E2E tests & docs | Antigravity |
+| 2026-12-25 | M5 SSE live tracking + Haversine ETA, M7 delay classification + OpenAI-compatible & Google Gemini (`thought_signature`) tool calling + grounded fallback, `scripts/test_gemini.py`, unit/integration/E2E tests & docs | Antigravity |

@@ -129,7 +129,7 @@ class AiToolCallingTest extends AbstractIntegrationTest {
     void llmExecutesToolsAndReturnsGroundedResponse() throws Exception {
         TestOrderFixture f = createPickedUpOrder();
 
-        // Step 1: Model requests get_order_status and get_order_eta
+        // Step 1: Model requests get_order_status and get_order_eta with Gemini thought_signature metadata
         PLANNED_RESPONSES.add(new MockHttpResult(200, """
                 {
                   "choices": [{
@@ -138,8 +138,18 @@ class AiToolCallingTest extends AbstractIntegrationTest {
                       "role": "assistant",
                       "content": null,
                       "tool_calls": [
-                        {"id":"tc_1","type":"function","function":{"name":"get_order_status","arguments":"{\\"order_id\\":\\"%s\\"}"}},
-                        {"id":"tc_2","type":"function","function":{"name":"get_order_eta","arguments":"{\\"order_id\\":\\"%s\\"}"}}
+                        {
+                          "id":"tc_1",
+                          "type":"function",
+                          "function":{"name":"get_order_status","arguments":"{\\"order_id\\":\\"%s\\"}"},
+                          "extra_content":{"google":{"thought_signature":"sig-token-alpha-123"}}
+                        },
+                        {
+                          "id":"tc_2",
+                          "type":"function",
+                          "function":{"name":"get_order_eta","arguments":"{\\"order_id\\":\\"%s\\"}"},
+                          "extra_content":{"google":{"thought_signature":"sig-token-beta-456"}}
+                        }
                       ]
                     }
                   }]
@@ -170,9 +180,11 @@ class AiToolCallingTest extends AbstractIntegrationTest {
         assertThat(json.get("tools_used")).hasSize(2);
         assertThat(CAPTURED_AUTH_HEADER.get()).isEqualTo("Bearer test-mock-ai-key");
 
-        // Verify tool results were sent back on second LLM request and excluded customer PII
+        // Verify tool results & Gemini extra_content thought_signature were sent back verbatim without PII
         List<String> captured = CAPTURED_REQUESTS.stream().toList();
         assertThat(captured).hasSize(2);
+        assertThat(captured.get(1)).contains("sig-token-alpha-123");
+        assertThat(captured.get(1)).contains("sig-token-beta-456");
         assertThat(captured.get(1)).contains("PICKED_UP");
         assertThat(captured.get(1)).doesNotContain(f.customer().getEmail());
         assertThat(captured.get(1)).doesNotContain("password");
@@ -283,6 +295,59 @@ class AiToolCallingTest extends AbstractIntegrationTest {
         HttpResponse<String> respTimeout = ask(f.customerToken(), f.order().getId(), "Where is my order?");
         assertThat(respTimeout.statusCode()).isEqualTo(200);
         assertThat(objectMapper.readTree(respTimeout.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+
+        // Provider HTTP 429 quota/rate limit
+        PLANNED_RESPONSES.add(new MockHttpResult(429, "{\"error\":{\"code\":429,\"message\":\"Quota exceeded\"}}", 0));
+        HttpResponse<String> resp429 = ask(f.customerToken(), f.order().getId(), "Where is my order?");
+        assertThat(resp429.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(resp429.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+
+        // Provider HTTP 401 invalid API key (must not leak API key)
+        PLANNED_RESPONSES.add(new MockHttpResult(401, "{\"error\":{\"code\":401,\"message\":\"API key not valid\"}}", 0));
+        HttpResponse<String> resp401 = ask(f.customerToken(), f.order().getId(), "Where is my order?");
+        assertThat(resp401.statusCode()).isEqualTo(200);
+        assertThat(resp401.body()).doesNotContain("test-mock-ai-key");
+        assertThat(objectMapper.readTree(resp401.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+    }
+
+    @Test
+    void deliveredPastElapsedMinutesDoesNotFalsePositiveFallback() throws Exception {
+        TestOrderFixture f = createPickedUpOrder();
+        Order delivered = f.order();
+        delivered.setStatus(OrderStatus.DELIVERED);
+        orderRepository.save(delivered);
+
+        PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                {
+                  "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                      "role": "assistant",
+                      "content": null,
+                      "tool_calls": [
+                        {"id":"tc_d1","type":"function","function":{"name":"get_order_status","arguments":"{\\"order_id\\":\\"%s\\"}"},"extra_content":{"google":{"thought_signature":"sig-del-1"}}}
+                      ]
+                    }
+                  }]
+                }
+                """.formatted(delivered.getId()), 0));
+        PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                {
+                  "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                      "role": "assistant",
+                      "content": "Yes, your order was delivered 5 minutes ago."
+                    }
+                  }]
+                }
+                """, 0));
+
+        HttpResponse<String> resp = ask(f.customerToken(), delivered.getId(), "Has my order been delivered?");
+        assertThat(resp.statusCode()).isEqualTo(200);
+        JsonNode json = objectMapper.readTree(resp.body());
+        assertThat(json.get("source").asText()).isEqualTo("AI_TOOL_CALLS");
+        assertThat(json.get("eta_minutes").asInt()).isZero();
     }
 
     @Test

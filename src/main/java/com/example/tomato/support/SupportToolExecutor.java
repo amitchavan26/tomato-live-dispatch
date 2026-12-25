@@ -72,8 +72,7 @@ public class SupportToolExecutor {
                                 "description", "UUID of the customer's authorized order"
                         )
                 ),
-                "required", List.of("order_id"),
-                "additionalProperties", false
+                "required", List.of("order_id")
         );
         return List.of(
                 new LlmClient.LlmToolDefinition(
@@ -165,6 +164,9 @@ public class SupportToolExecutor {
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("from_status", h.getFromStatus() != null ? h.getFromStatus().name() : null);
                     entry.put("to_status", h.getToStatus().name());
+                    if (h.getReason() != null && !h.getReason().isBlank()) {
+                        entry.put("reason", h.getReason());
+                    }
                     entry.put("timestamp", h.getCreatedAt() != null ? h.getCreatedAt().toString() : null);
                     return entry;
                 })

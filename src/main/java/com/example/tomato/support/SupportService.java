@@ -32,8 +32,9 @@ public class SupportService {
     private static final int MAX_TOTAL_TOOL_CALLS = 8;
 
     private static final Pattern ETA_CLAIM_PATTERN = Pattern.compile(
-            "(?i)\\b(?:arrive|eta|estimated|arriving|reach|delivered|ready)\\b[^.\\n]{0,35}?\\b(\\d+)\\s*(?:min|minute|minutes)\\b");
-    private static final Pattern GENERIC_MINUTE_PATTERN = Pattern.compile("(?i)\\b(\\d+)\\s*(?:min|minute|minutes)\\b");
+            "(?i)\\b(?:arrive\\s+in|arriving\\s+in|eta\\s*(?:is|of|:)?|estimated\\s+(?:arrival|delivery|time)?\\s*(?:is|of|in)?|take\\s+(?:about|around|approximately)?|away\\s+in)\\b[^.\\n]{0,25}?\\b(\\d+)\\s*(?:min|minute|minutes)\\b");
+    private static final Pattern FUTURE_ETA_ON_DELIVERED_PATTERN = Pattern.compile(
+            "(?i)\\b(?:will\\s+arrive|arriving|eta|estimated\\s+arrival|estimated\\s+delivery)\\b[^.\\n]{0,25}?\\b[1-9]\\d*\\s*(?:min|minute|minutes)\\b");
     private static final Pattern DELIVERED_CLAIM_PATTERN = Pattern.compile(
             "(?i)\\b(has been delivered|was delivered|already delivered|order is delivered)\\b");
     private static final Pattern STILL_IN_TRANSIT_PATTERN = Pattern.compile(
@@ -161,7 +162,8 @@ public class SupportService {
                 return new AiRunResult(false, null, List.copyOf(toolsUsed));
             }
 
-            messages.add(LlmClient.LlmMessage.assistant(response.content(), response.toolCalls()));
+            messages.add(LlmClient.LlmMessage.assistant(
+                    response.content(), response.toolCalls(), response.extraContent()));
             for (LlmClient.LlmToolCall call : response.toolCalls()) {
                 totalToolCalls++;
                 SupportToolExecutor.ToolExecutionOutcome outcome =
@@ -309,7 +311,7 @@ public class SupportService {
                     return false;
                 }
             }
-            if (facts.status() == OrderStatus.DELIVERED && GENERIC_MINUTE_PATTERN.matcher(answer).find()) {
+            if (facts.status() == OrderStatus.DELIVERED && FUTURE_ETA_ON_DELIVERED_PATTERN.matcher(answer).find()) {
                 return false;
             }
         }

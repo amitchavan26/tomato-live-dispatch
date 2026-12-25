@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -13,6 +14,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -93,14 +95,30 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new AiProviderException("AI provider request was interrupted", ex);
+        } catch (HttpTimeoutException ex) {
+            log.warn("AI provider request timed out after {}s", timeout.toSeconds());
+            throw new AiProviderException("AI provider request timed out", ex);
         } catch (IOException ex) {
             log.warn("AI provider communication failure: {}", ex.getClass().getSimpleName());
             throw new AiProviderException("AI provider request failed", ex);
         }
 
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            log.warn("AI provider returned non-success status code {}", response.statusCode());
-            throw new AiProviderException("AI provider returned HTTP " + response.statusCode());
+        int statusCode = response.statusCode();
+        if (statusCode < 200 || statusCode >= 300) {
+            if (statusCode == 429) {
+                log.warn("AI provider rate limit or quota exceeded (HTTP 429)");
+                throw new AiProviderException("AI provider rate limit or quota exceeded (HTTP 429)");
+            }
+            if (statusCode == 401 || statusCode == 403) {
+                log.warn("AI provider authentication/authorization failed (HTTP {})", statusCode);
+                throw new AiProviderException("AI provider authentication failed (HTTP " + statusCode + ")");
+            }
+            if (statusCode >= 500) {
+                log.warn("AI provider temporarily unavailable (HTTP {})", statusCode);
+                throw new AiProviderException("AI provider temporarily unavailable (HTTP " + statusCode + ")");
+            }
+            log.warn("AI provider returned non-success status code {}", statusCode);
+            throw new AiProviderException("AI provider returned HTTP " + statusCode);
         }
 
         return parseResponse(response.body());
@@ -141,15 +159,23 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         if (message.toolCallId() != null) {
             map.put("tool_call_id", message.toolCallId());
         }
+        if (message.extraContent() != null && !message.extraContent().isEmpty()) {
+            map.put("extra_content", message.extraContent());
+        }
         if (message.toolCalls() != null && !message.toolCalls().isEmpty()) {
-            map.put("tool_calls", message.toolCalls().stream().map(tc -> Map.of(
-                    "id", tc.id(),
-                    "type", "function",
-                    "function", Map.of(
-                            "name", tc.name(),
-                            "arguments", tc.argumentsJson() != null ? tc.argumentsJson() : "{}"
-                    )
-            )).toList());
+            map.put("tool_calls", message.toolCalls().stream().map(tc -> {
+                Map<String, Object> tcMap = new LinkedHashMap<>();
+                tcMap.put("id", tc.id());
+                tcMap.put("type", "function");
+                tcMap.put("function", Map.of(
+                        "name", tc.name(),
+                        "arguments", tc.argumentsJson() != null ? tc.argumentsJson() : "{}"
+                ));
+                if (tc.extraContent() != null && !tc.extraContent().isEmpty()) {
+                    tcMap.put("extra_content", tc.extraContent());
+                }
+                return tcMap;
+            }).toList());
         }
         return map;
     }
@@ -174,35 +200,45 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
             }
             JsonNode first = choices.get(0);
             JsonNode message = first.path("message");
-            String finishReason = first.path("finish_reason").isMissingNode()
-                    ? null : first.path("finish_reason").asText(null);
+            String finishReason = first.path("finish_reason").isMissingNode() || first.path("finish_reason").isNull()
+                    ? null : first.path("finish_reason").asString(null);
             String content = message.path("content").isNull() || message.path("content").isMissingNode()
-                    ? null : message.path("content").asText(null);
+                    ? null : message.path("content").asString(null);
+            Map<String, Object> msgExtraContent = extractObjectMap(message.path("extra_content"));
 
             List<LlmToolCall> toolCalls = new ArrayList<>();
             JsonNode rawToolCalls = message.path("tool_calls");
             if (rawToolCalls.isArray()) {
                 for (JsonNode tc : rawToolCalls) {
-                    String id = tc.path("id").asText("");
+                    String id = tc.path("id").asString("");
                     JsonNode fn = tc.path("function");
-                    String name = fn.path("name").asText("");
+                    String name = fn.path("name").asString("");
                     JsonNode argsNode = fn.path("arguments");
-                    String argsJson = argsNode.isString() ? argsNode.asText("{}") : argsNode.toString();
+                    String argsJson = argsNode.isString() ? argsNode.asString("{}") : argsNode.toString();
+                    Map<String, Object> tcExtraContent = extractObjectMap(tc.path("extra_content"));
                     if (!name.isBlank()) {
                         toolCalls.add(new LlmToolCall(
                                 id.isBlank() ? "call_" + toolCalls.size() : id,
                                 name,
-                                argsJson
+                                argsJson,
+                                tcExtraContent
                         ));
                     }
                 }
             }
 
-            return new LlmResponse(content, List.copyOf(toolCalls), finishReason);
+            return new LlmResponse(content, List.copyOf(toolCalls), finishReason, msgExtraContent);
         } catch (AiProviderException ex) {
             throw ex;
         } catch (Exception ex) {
             throw new AiProviderException("Failed to parse AI provider response", ex);
         }
+    }
+
+    private Map<String, Object> extractObjectMap(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull() || !node.isObject()) {
+            return null;
+        }
+        return objectMapper.convertValue(node, new TypeReference<>() {});
     }
 }

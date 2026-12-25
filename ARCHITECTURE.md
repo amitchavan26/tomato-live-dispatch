@@ -112,12 +112,13 @@ sequenceDiagram
 
 ### 6. Grounded AI Support & Operational Delay Classification (M7)
 - **No Long DB Transactions During LLM Calls**: Ownership and initial backend facts load in a short read-only `TransactionTemplate` *before* calling `LlmClient.chat`, and each tool call runs its own brief read-only lookup.
+- **Google Gemini Compatibility**: `OpenAiCompatibleLlmClient` supports Gemini's OpenAI-compatible `/v1beta/openai/chat/completions` endpoint, preserves `extra_content.google.thought_signature` verbatim across multi-turn tool calls, avoids unsupported `additionalProperties` restrictions in tool schemas, and translates `HttpTimeoutException`, HTTP `429` quota, `401`/`403` auth, and `5xx` errors into `AiProviderException` for seamless `FACTUAL_FALLBACK`.
 - **Strict Authorization Binding**: `SupportToolExecutor` only exposes 4 read-only tools (`get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`) and rejects any tool argument whose `order_id` does not match the caller's authorized `orderId`.
 - **Response Grounding**: `SupportService` populates `status`, `eta_minutes`, and `delay_reason` directly from backend services and replaces blank, tool-skipping, timed-out, failing, or contradictory LLM text with `FACTUAL_FALLBACK`.
 
 ### 7. Known Limitations & Trade-offs
 - **Single-instance SSE registry & Redis assumption**: In-memory `SseEmitter` subscriptions work cleanly for a single-instance deployment; scaling to multiple app instances would require Redis Pub/Sub event broadcasting across nodes. No historical event replay buffer is kept beyond sending a fresh `snapshot` on reconnect.
-- **Simulated vs. real external LLM / 300-order stress test**: External LLM tool-calling behavior is verified against a local HTTP OpenAI-compatible mock server (`AiToolCallingTest`) while defaulting to `AI_ENABLED=false` (`FACTUAL_FALLBACK`) when no external API key is supplied.
+- **External LLM latency, quota & model availability**: Live Gemini calls depend on external network latency, project quota (`429`), and transient availability (`503`). `gemini-3.5-flash-lite` completed 2-turn tool calling cleanly within `AI_TIMEOUT_SECONDS=20`, whereas `gemini-helium` exceeded 20–30s timeouts and saw transient `503` load errors; unit/integration tests remain decoupled via mocked HTTP (`AiToolCallingTest`) while live verification uses `scripts/test_gemini.py`.
 
 ## Competition Walkthrough Q&A
 
