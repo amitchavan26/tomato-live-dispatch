@@ -29,6 +29,15 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
     Optional<Order> findByIdForUpdate(@Param("id") UUID id);
 
     @Query("""
+            SELECT o FROM Order o
+            JOIN FETCH o.customer
+            JOIN FETCH o.restaurant
+            LEFT JOIN FETCH o.rider
+            WHERE o.id = :id
+            """)
+    Optional<Order> findByIdWithDetails(@Param("id") UUID id);
+
+    @Query("""
             SELECT o.id FROM Order o
             WHERE o.status = 'READY'
               AND o.paymentStatus = 'SUCCEEDED'

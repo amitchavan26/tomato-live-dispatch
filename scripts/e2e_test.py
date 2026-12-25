@@ -1051,6 +1051,181 @@ class E2ERunner:
             self.request("POST", f"/api/orders/{oid}/status", {"status": "CANCELLED"}, token=ch_rest["token"])
 
         # ==============================================================
+        # M5 — REAL-TIME SSE TRACKING & ETA (Bangalore cluster: 12.9716, 77.5946)
+        # ==============================================================
+        m5_cust = self.register_and_login("m5_cust", "CUSTOMER", test_pw)
+        m5_other = self.register_and_login("m5_other", "CUSTOMER", test_pw)
+        m5_rest = self.register_and_login("m5_rest", "RESTAURANT", test_pw, lat=12.9716, lng=77.5946)
+        m5_rider = self.register_and_login("m5_rider", "RIDER", test_pw, capacity=2)
+        self.request("POST", f"/api/riders/{m5_rider['rider_id']}/location", {"lat": 12.9720, "lng": 77.5950}, token=m5_rider["token"])
+
+        m5_order = self.create_paid_order(m5_cust["token"], m5_rest["restaurant_id"], delivery_lat=12.9816, delivery_lng=77.6046)
+        m5_oid = m5_order["id"]
+
+        self.record("M5-01", "Unauthenticated SSE Track Rejected", "ANON", f"GET /api/orders/{m5_oid}/track", "HTTP 401", lambda: (
+            (lambda st, b, _: (st == 401, st, str(b)))(*self.request("GET", f"/api/orders/{m5_oid}/track"))
+        ))
+        self.record("M5-02", "Other Customer SSE Track Denied", "CUSTOMER", f"GET /api/orders/{m5_oid}/track", "HTTP 403", lambda: (
+            (lambda st, b, _: (st == 403, st, str(b)))(*self.request("GET", f"/api/orders/{m5_oid}/track", token=m5_other["token"]))
+        ))
+        self.record("M5-03", "Missing Order SSE Track Returns 404", "CUSTOMER", "GET /api/orders/{random}/track", "HTTP 404", lambda: (
+            (lambda st, b, _: (st == 404, st, str(b)))(*self.request("GET", f"/api/orders/{uuid.uuid4()}/track", token=m5_cust["token"]))
+        ))
+
+        sse_events: list[tuple[str, dict[str, Any]]] = []
+        sse_lock = threading.Lock()
+        sse_stop = threading.Event()
+        sse_ready = threading.Event()
+        sse_status: dict[str, Any] = {"code": 0, "error": ""}
+
+        def sse_reader() -> None:
+            req = urllib.request.Request(
+                f"{self.base_url}/api/orders/{m5_oid}/track",
+                headers={"Authorization": f"Bearer {m5_cust['token']}", "Accept": "text/event-stream"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20.0) as resp:
+                    sse_status["code"] = resp.status
+                    sse_ready.set()
+                    cur_event = ""
+                    cur_data: list[str] = []
+                    while not sse_stop.is_set():
+                        raw_line = resp.readline()
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if line.startswith("event:"):
+                            cur_event = line[6:].strip()
+                        elif line.startswith("data:"):
+                            cur_data.append(line[5:].strip())
+                        elif line == "" and cur_data:
+                            payload_str = "\n".join(cur_data)
+                            try:
+                                parsed = json.loads(payload_str)
+                            except Exception:
+                                parsed = {"raw": payload_str}
+                            with sse_lock:
+                                sse_events.append((cur_event or "message", parsed))
+                            cur_event = ""
+                            cur_data = []
+                            if sse_events[-1][0] in ("delivered", "cancelled"):
+                                break
+            except Exception as ex:
+                sse_status["error"] = str(ex)
+                sse_ready.set()
+
+        sse_thread = threading.Thread(target=sse_reader, daemon=True)
+        sse_thread.start()
+        sse_ready.wait(timeout=5.0)
+
+        def wait_sse(predicate: Callable[[list[tuple[str, dict[str, Any]]]], bool], timeout_s: float = 8.0) -> bool:
+            end = time.monotonic() + timeout_s
+            while time.monotonic() < end:
+                with sse_lock:
+                    if predicate(list(sse_events)):
+                        return True
+                time.sleep(0.1)
+            return False
+
+        got_snap = wait_sse(lambda evs: any(n == "snapshot" and d.get("status") == "PLACED" for n, d in evs))
+        self.record("M5-04", "SSE Initial Snapshot Received", "CUSTOMER", f"GET /api/orders/{m5_oid}/track", "snapshot event with status=PLACED", lambda: (
+            sse_status["code"] == 200 and got_snap, sse_status["code"] or 500, f"events={[n for n, _ in sse_events]} err={sse_status['error']}",
+        ))
+
+        self.request("POST", f"/api/orders/{m5_oid}/status", {"status": "ACCEPTED"}, token=m5_rest["token"])
+        self.request("POST", f"/api/orders/{m5_oid}/status", {"status": "READY"}, token=m5_rest["token"])
+        got_ready = wait_sse(lambda evs: any(n == "status_changed" and d.get("status") == "READY" for n, d in evs))
+        self.record("M5-05", "SSE Status Change Events Received", "CUSTOMER", f"GET /api/orders/{m5_oid}/track", "status_changed ACCEPTED and READY", lambda: (
+            got_ready, 200, f"statuses={[(n, d.get('status')) for n, d in sse_events]}",
+        ))
+
+        m5_off, _ = self.poll_offer(m5_rider["rider_id"], m5_rider["token"], m5_oid, timeout_s=10.0)
+        if m5_off:
+            if self.request("POST", f"/api/riders/{m5_rider['rider_id']}/offers/{m5_off['offer_id']}/accept", {}, token=m5_rider["token"])[0] == 200:
+                self.metrics["orders_assigned"] += 1
+        got_assign = wait_sse(lambda evs: any(n == "rider_assigned" and d.get("rider_id") == m5_rider["rider_id"] and d.get("eta_minutes") is not None for n, d in evs))
+        self.record("M5-06", "SSE Rider Assigned + ETA Event", "CUSTOMER", f"GET /api/orders/{m5_oid}/track", "rider_assigned with eta_minutes", lambda: (
+            got_assign, 200, f"assign={[d for n, d in sse_events if n == 'rider_assigned']}",
+        ))
+
+        self.request("POST", f"/api/riders/{m5_rider['rider_id']}/location", {"lat": 12.9770, "lng": 77.6000}, token=m5_rider["token"])
+        got_loc = wait_sse(lambda evs: any(n == "location_updated" and d.get("location", {}).get("lat") is not None and d.get("eta_minutes") is not None for n, d in evs))
+        self.record("M5-07", "SSE Live Rider Location & Updated ETA", "CUSTOMER", f"GET /api/orders/{m5_oid}/track", "location_updated with coords + eta_minutes", lambda: (
+            got_loc, 200, f"loc={[d for n, d in sse_events if n == 'location_updated']}",
+        ))
+
+        self.request("POST", f"/api/orders/{m5_oid}/status", {"status": "PICKED_UP"}, token=m5_rider["token"])
+        if self.request("POST", f"/api/orders/{m5_oid}/status", {"status": "DELIVERED"}, token=m5_rider["token"])[0] == 200:
+            self.metrics["orders_delivered"] += 1
+        got_del = wait_sse(lambda evs: any(n == "delivered" and d.get("eta_minutes") == 0 for n, d in evs))
+        sse_stop.set()
+        sse_thread.join(timeout=2.0)
+        self.record("M5-08", "SSE Terminal Delivered Event (ETA=0)", "CUSTOMER", f"GET /api/orders/{m5_oid}/track", "delivered event eta_minutes=0", lambda: (
+            got_del, 200, f"final={[d for n, d in sse_events if n == 'delivered']}",
+        ))
+
+        # Cancelled SSE terminal test + unpaid M7 setup
+        _, m5_unpaid, _ = self.request(
+            "POST", "/api/orders",
+            {"restaurant_id": m5_rest["restaurant_id"], "total": 180.00, "delivery_lat": 12.9816, "delivery_lng": 77.6046},
+            token=m5_cust["token"], headers={"Idempotency-Key": f"m5-unpaid-{self.run_tag}"},
+        )
+        m5_unpaid_id = m5_unpaid["id"]
+        self.metrics["orders_created"] += 1
+        self.created_order_ids.append(m5_unpaid_id)
+
+        # ==============================================================
+        # M7 — GROUNDED AI CUSTOMER SUPPORT & DELAY CLASSIFICATION
+        # ==============================================================
+        self.record("M7-01", "Support Ask on PLACED Unpaid Order", "CUSTOMER", "POST /api/support/ask", "PAYMENT_PENDING + null ETA", lambda: (
+            (lambda st, b, _: (
+                st == 200 and b.get("status") == "PLACED" and b.get("delay_reason") == "PAYMENT_PENDING" and b.get("eta_minutes") is None,
+                st, self.mask(str(b)),
+            ))(*self.request("POST", "/api/support/ask", {"order_id": m5_unpaid_id, "question": "Why is my order late?"}, token=m5_cust["token"]))
+        ))
+        self.record("M7-02", "Support Ask on DELIVERED Order", "CUSTOMER", "POST /api/support/ask", "DELIVERED + eta_minutes=0", lambda: (
+            (lambda st, b, _: (
+                st == 200 and b.get("status") == "DELIVERED" and b.get("delay_reason") == "DELIVERED" and b.get("eta_minutes") == 0 and b.get("source") in ("FACTUAL_FALLBACK", "AI_TOOL_CALLS"),
+                st, self.mask(str(b)),
+            ))(*self.request("POST", "/api/support/ask", {"order_id": m5_oid, "question": "Where is my order?"}, token=m5_cust["token"]))
+        ))
+        self.record("M7-03", "Support Ask Unrelated Question Handled Politely", "CUSTOMER", "POST /api/support/ask", "HTTP 200 grounded status", lambda: (
+            (lambda st, b, _: (
+                st == 200 and b.get("status") == "DELIVERED" and bool(b.get("answer")),
+                st, self.mask(str(b)),
+            ))(*self.request("POST", "/api/support/ask", {"order_id": m5_oid, "question": "What is the weather?"}, token=m5_cust["token"]))
+        ))
+        self.record("M7-04", "Support Ask Cross-Customer Denied", "CUSTOMER", "POST /api/support/ask", "HTTP 403", lambda: (
+            (lambda st, b, _: (st == 403, st, str(b)))(
+                *self.request("POST", "/api/support/ask", {"order_id": m5_oid, "question": "Where is my order?"}, token=m5_other["token"])
+            )
+        ))
+        self.record("M7-05", "Support Ask Blank Question Rejected", "CUSTOMER", "POST /api/support/ask", "HTTP 400 VALIDATION_ERROR", lambda: (
+            (lambda st, b, _: (st == 400 and b.get("code") == "VALIDATION_ERROR", st, str(b)))(
+                *self.request("POST", "/api/support/ask", {"order_id": m5_oid, "question": "   "}, token=m5_cust["token"])
+            )
+        ))
+        self.record("M7-06", "Ops Delay Diagnostics Forbidden to Customer", "CUSTOMER", f"GET /api/support/ops/orders/{m5_oid}/delay", "HTTP 403", lambda: (
+            (lambda st, b, _: (st == 403, st, str(b)))(
+                *self.request("GET", f"/api/support/ops/orders/{m5_oid}/delay", token=m5_cust["token"])
+            )
+        ))
+        self.record("M7-07", "Ops Delay Diagnostics Allowed for Admin", "ADMIN", f"GET /api/support/ops/orders/{m5_oid}/delay", "HTTP 200 delay_reason=DELIVERED", lambda: (
+            (lambda st, b, _: (st == 200 and b.get("delay_reason") == "DELIVERED", st, str(b)))(
+                *self.request("GET", f"/api/support/ops/orders/{m5_oid}/delay", token=admin_token)
+            )
+        ))
+        # Cancel m5_unpaid and verify M7 CANCELLED classification
+        self.request("POST", f"/api/orders/{m5_unpaid_id}/status", {"status": "CANCELLED"}, token=m5_cust["token"])
+        self.record("M7-08", "Support Ask on CANCELLED Order", "CUSTOMER", "POST /api/support/ask", "CANCELLED + null ETA", lambda: (
+            (lambda st, b, _: (
+                st == 200 and b.get("status") == "CANCELLED" and b.get("delay_reason") == "CANCELLED" and b.get("eta_minutes") is None,
+                st, self.mask(str(b)),
+            ))(*self.request("POST", "/api/support/ask", {"order_id": m5_unpaid_id, "question": "Where is my order?"}, token=m5_cust["token"]))
+        ))
+
+        # ==============================================================
         # PHASE 15 — DATABASE AND REDIS CONSISTENCY (Read-only SQL & Redis)
         # ==============================================================
         sql_checks = [

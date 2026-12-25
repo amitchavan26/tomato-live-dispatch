@@ -225,6 +225,8 @@ public class DispatchService {
         riderRepository.save(rider);
         dispatchOfferRepository.save(offer);
 
+        eventPublisher.publishEvent(new RiderAssignedEvent(order.getId(), rider.getId()));
+
         return new AcceptOfferResponse(
                 offer.getId(),
                 order.getId(),

@@ -12,8 +12,8 @@ Tomato Live is a single-deployable Spring Boot 4.1.3 (Java 21) backend backed by
 | M3 Rider Locations (`rider`) | Implemented | Atomic Redis GEO + ZSET Lua updates & stale cleanup, 60s online TTL, `GEOSEARCH` + DB capacity batching |
 | M4 Dispatch Engine (`dispatch`) | Implemented | Redis Streams async queue, 30s offer expiry, atomic row-locked acceptance, DB recovery |
 | M6 Signed Payment Webhook (`payment`) | Implemented | Raw-body HMAC-SHA256 verification, 409 replay/conflict rejection, `payment_events` audit |
-| M5 Live Tracking (`tracking`) | Planned | SSE stream for order status and ETA |
-| M7 AI Support (`support`) | Planned | Tool-calling order diagnostics |
+| M5 Live Tracking (`tracking`) | Implemented | SSE `SseEmitter`, post-commit domain events, async rider location fan-out, Haversine ETA |
+| M7 AI Support (`support`) | Implemented | Deterministic delay classifier, 4 read-only backend tools, OpenAI-compatible client, grounded fallback |
 
 ## Redis Streams Dispatch Architecture
 
@@ -40,6 +40,36 @@ sequenceDiagram
     Rider->>DispSvc: POST /api/riders/{id}/offers/{offerId}/accept
     DispSvc->>DispSvc: Lock Order -> Rider -> Offer, assign rider_id, active_orders + 1, offer ACCEPTED
     DispSvc-->>Rider: 200 OK (Order stays READY)
+```
+
+## Real-Time Tracking & Grounded AI Support Architecture (M5 & M7)
+
+```mermaid
+sequenceDiagram
+    participant Cust as Customer
+    participant Track as TrackingController/Service
+    participant Bus as Spring Async Fan-Out
+    participant Sup as SupportService
+    participant LLM as OpenAI-Compat LLM
+    participant Tools as SupportToolExecutor
+
+    Cust->>Track: GET /api/orders/{id}/track (JWT)
+    Track->>Track: Verify CustomerOwnerOrAdmin
+    Track-->>Cust: event: snapshot (initial state + ETA)
+    Note over Bus: OrderService / DispatchService (AFTER_COMMIT)<br/>& RiderLocationService -> TrackingEventListener
+    Bus->>Track: Status / Assignment / Location updates
+    Track-->>Cust: status_changed / rider_assigned / location_updated / delivered
+
+    Cust->>Sup: POST /api/support/ask {order_id, question}
+    Sup->>Sup: Verify CustomerOwnerOrAdmin (read-only TX released before HTTP)
+    Sup->>LLM: Chat Completions + 4 tool schemas
+    LLM-->>Sup: tool_call get_order_status / get_order_eta / classify_delay_reason
+    Sup->>Tools: Execute bound strictly to authorized order_id
+    Tools-->>Sup: Authoritative PostgreSQL / Redis / ETA JSON
+    Sup->>LLM: Tool outputs
+    LLM-->>Sup: Grounded natural-language answer
+    Sup->>Sup: Validate claims against authoritative backend facts
+    Sup-->>Cust: 200 OK (AI_TOOL_CALLS or FACTUAL_FALLBACK)
 ```
 
 ## Key Design Decisions
@@ -75,9 +105,19 @@ sequenceDiagram
   - `DispatchStreamConsumer.reclaimAbandonedPending` uses `XPENDING` + `XCLAIM` for messages idle beyond `dispatch.pending-claim-idle-ms` (capped at 5 retries).
   - `DispatchRecoveryService` scans `READY` unassigned orders with no valid `PENDING` offer (and `next_dispatch_at <= now`) in batches of 50 and re-publishes jobs.
 
-### 5. Known Limitations & Trade-offs
-- **Single-region / single-Redis assumption**: Redis is used for ephemeral location queries and async queue delivery; PostgreSQL remains the source of truth for assignments and capacity.
-- **Simulated vs. real 300-order stress test**: Today's verification covers a 25-order end-to-end HTTP load test and parallel G1 concurrency tests; the full 100-rider / 300-order simulator run is scheduled for Day 5.
+### 5. Live Tracking & ETA Design (M5)
+- **Non-Blocking Streaming**: `GET /api/orders/{id}/track` validates order ownership upfront via `SecurityUtils.requireCustomerOwnerOrAdmin(order)`, sends an initial `snapshot`, and registers the `SseEmitter` in a `ConcurrentHashMap<UUID, CopyOnWriteArrayList<SseEmitter>>` (plus a `riderToOrders` index to avoid per-subscriber DB queries on location pings).
+- **Bounded Async Fan-Out**: `TrackingEventListener` dispatches status (`AFTER_COMMIT`), rider assignment (`AFTER_COMMIT`), and location updates through a bounded `ThreadPoolExecutor` (`CallerRunsPolicy` / bounded queue) so slow or dead SSE subscribers cannot block order transitions or Redis location ingestion. Dead emitters are removed on `IOException`.
+- **Haversine ETA (`EtaService`)**: Straight-line distance (`R = 6371 km`, `ceil(km / speed_kmh * 60)`). Does not model road topology or live traffic. Returns `null` with an explanatory reason when the rider is unassigned, offline (`>= 60s`), or coordinates are missing; returns `0` for `DELIVERED`.
+
+### 6. Grounded AI Support & Operational Delay Classification (M7)
+- **No Long DB Transactions During LLM Calls**: Ownership and initial backend facts load in a short read-only `TransactionTemplate` *before* calling `LlmClient.chat`, and each tool call runs its own brief read-only lookup.
+- **Strict Authorization Binding**: `SupportToolExecutor` only exposes 4 read-only tools (`get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`) and rejects any tool argument whose `order_id` does not match the caller's authorized `orderId`.
+- **Response Grounding**: `SupportService` populates `status`, `eta_minutes`, and `delay_reason` directly from backend services and replaces blank, tool-skipping, timed-out, failing, or contradictory LLM text with `FACTUAL_FALLBACK`.
+
+### 7. Known Limitations & Trade-offs
+- **Single-instance SSE registry & Redis assumption**: In-memory `SseEmitter` subscriptions work cleanly for a single-instance deployment; scaling to multiple app instances would require Redis Pub/Sub event broadcasting across nodes. No historical event replay buffer is kept beyond sending a fresh `snapshot` on reconnect.
+- **Simulated vs. real external LLM / 300-order stress test**: External LLM tool-calling behavior is verified against a local HTTP OpenAI-compatible mock server (`AiToolCallingTest`) while defaulting to `AI_ENABLED=false` (`FACTUAL_FALLBACK`) when no external API key is supplied.
 
 ## Competition Walkthrough Q&A
 
@@ -87,3 +127,5 @@ sequenceDiagram
    `acceptOffer` captures the server UTC wall-clock time *after* acquiring the row locks and checks `now.isBefore(offer.getExpiresAt())`. Even if the background `OfferExpirationService` has not swept the row yet, accepting at or after `expires_at` immediately fails with `409 CONFLICT`, rolls back without assigning the rider or incrementing `active_orders`, and leaves the offer to be marked `EXPIRED` and redispatched to the next eligible rider.
 3. **How do rider location writes scale?**
    Every `POST /api/riders/{id}/location` executes a single atomic Redis Lua script (`GEOADD` + `ZADD`) with zero PostgreSQL writes per ping. Out-of-order older timestamps are rejected inside Lua, stale cleanup runs in bounded Lua batches that re-verify `last_seen` atomically, and dispatch queries perform one `GEOSEARCH`, one `ZRANGEBYSCORE`, and one batch PostgreSQL capacity query.
+4. **How do you prevent the AI assistant from leaking another customer's order or hallucinating an ETA?**
+   `SupportService` authorizes the order via `SecurityUtils.requireCustomerOwnerOrAdmin(order)` before calling the LLM. `SupportToolExecutor` enforces that any model-supplied `order_id` equals that pre-authorized UUID, returning an access-denied error without querying the DB on mismatch. Finally, structured fields (`status`, `eta_minutes`, `delay_reason`) always come from backend services, and `isAnswerGrounded` rejects contradictory LLM text in favor of `FACTUAL_FALLBACK`.

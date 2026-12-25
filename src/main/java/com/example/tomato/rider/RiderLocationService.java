@@ -8,6 +8,7 @@ import com.example.tomato.common.ServiceUnavailableException;
 import com.example.tomato.order.UserRole;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.domain.Range;
 import org.springframework.data.geo.*;
@@ -63,6 +64,7 @@ public class RiderLocationService {
 
     private final StringRedisTemplate redisTemplate;
     private final RiderRepository riderRepository;
+    private final ApplicationEventPublisher eventPublisher;
     private final double defaultSearchRadiusKm;
     private Clock clock;
 
@@ -70,9 +72,11 @@ public class RiderLocationService {
     public RiderLocationService(
             StringRedisTemplate redisTemplate,
             RiderRepository riderRepository,
+            ApplicationEventPublisher eventPublisher,
             @Value("${dispatch.search-radius-km:5.0}") double defaultSearchRadiusKm) {
         this.redisTemplate = redisTemplate;
         this.riderRepository = riderRepository;
+        this.eventPublisher = eventPublisher;
         this.defaultSearchRadiusKm = defaultSearchRadiusKm;
         this.clock = Clock.systemUTC();
     }
@@ -110,6 +114,9 @@ public class RiderLocationService {
         } catch (DataAccessException ex) {
             throw new ServiceUnavailableException("Location service temporarily unavailable", ex);
         }
+
+        eventPublisher.publishEvent(new RiderLocationUpdatedEvent(
+                riderId, request.lat(), request.lng(), true, java.time.Instant.ofEpochMilli(nowMs)));
 
         return new RiderLocationResponse(riderId, request.lat(), request.lng(), true, nowMs);
     }

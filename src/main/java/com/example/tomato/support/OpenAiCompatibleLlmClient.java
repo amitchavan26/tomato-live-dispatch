@@ -1,0 +1,208 @@
+package com.example.tomato.support;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Lightweight OpenAI-compatible Chat Completions HTTP client supporting function/tool calling.
+ */
+@Component
+public class OpenAiCompatibleLlmClient implements LlmClient {
+
+    private static final Logger log = LoggerFactory.getLogger(OpenAiCompatibleLlmClient.class);
+
+    private final boolean enabled;
+    private final String baseUrl;
+    private final String apiKey;
+    private final String model;
+    private final Duration timeout;
+    private final ObjectMapper objectMapper;
+    private final HttpClient httpClient;
+
+    @Autowired
+    public OpenAiCompatibleLlmClient(
+            @Value("${ai.enabled:false}") boolean enabled,
+            @Value("${ai.base-url:https://api.openai.com/v1}") String baseUrl,
+            @Value("${ai.api-key:}") String apiKey,
+            @Value("${ai.model:gpt-4o-mini}") String model,
+            @Value("${ai.timeout-seconds:10}") long timeoutSeconds,
+            ObjectMapper objectMapper) {
+        this(enabled, baseUrl, apiKey, model, Duration.ofSeconds(Math.max(1L, timeoutSeconds)), objectMapper, null);
+    }
+
+    OpenAiCompatibleLlmClient(
+            boolean enabled,
+            String baseUrl,
+            String apiKey,
+            String model,
+            Duration timeout,
+            ObjectMapper objectMapper,
+            HttpClient customHttpClient) {
+        this.enabled = enabled;
+        this.baseUrl = baseUrl != null ? baseUrl.trim() : "";
+        this.apiKey = apiKey != null ? apiKey.trim() : "";
+        this.model = model != null ? model.trim() : "";
+        this.timeout = timeout;
+        this.objectMapper = objectMapper;
+        this.httpClient = customHttpClient != null
+                ? customHttpClient
+                : HttpClient.newBuilder().connectTimeout(timeout).build();
+    }
+
+    @Override
+    public boolean isConfigured() {
+        return enabled && !baseUrl.isEmpty() && !apiKey.isEmpty() && !model.isEmpty();
+    }
+
+    @Override
+    public LlmResponse chat(LlmRequest request) {
+        if (!isConfigured()) {
+            throw new AiProviderException("AI provider is disabled or not configured");
+        }
+
+        String endpoint = normalizeEndpoint(baseUrl);
+        String bodyJson = serializeRequest(request);
+
+        HttpRequest httpRequest = HttpRequest.newBuilder()
+                .uri(URI.create(endpoint))
+                .timeout(timeout)
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
+                .POST(HttpRequest.BodyPublishers.ofString(bodyJson))
+                .build();
+
+        HttpResponse<String> response;
+        try {
+            response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AiProviderException("AI provider request was interrupted", ex);
+        } catch (IOException ex) {
+            log.warn("AI provider communication failure: {}", ex.getClass().getSimpleName());
+            throw new AiProviderException("AI provider request failed", ex);
+        }
+
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            log.warn("AI provider returned non-success status code {}", response.statusCode());
+            throw new AiProviderException("AI provider returned HTTP " + response.statusCode());
+        }
+
+        return parseResponse(response.body());
+    }
+
+    private String normalizeEndpoint(String rawBaseUrl) {
+        String trimmed = rawBaseUrl.endsWith("/")
+                ? rawBaseUrl.substring(0, rawBaseUrl.length() - 1)
+                : rawBaseUrl;
+        if (trimmed.endsWith("/chat/completions")) {
+            return trimmed;
+        }
+        return trimmed + "/chat/completions";
+    }
+
+    private String serializeRequest(LlmRequest request) {
+        try {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("model", model);
+            payload.put("temperature", 0.1);
+            payload.put("messages", request.messages().stream().map(this::toMessageMap).toList());
+            if (request.tools() != null && !request.tools().isEmpty()) {
+                payload.put("tools", request.tools().stream().map(this::toToolMap).toList());
+                payload.put("tool_choice", "auto");
+            }
+            return objectMapper.writeValueAsString(payload);
+        } catch (Exception ex) {
+            throw new AiProviderException("Failed to serialize AI provider request", ex);
+        }
+    }
+
+    private Map<String, Object> toMessageMap(LlmMessage message) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("role", message.role());
+        if (message.content() != null) {
+            map.put("content", message.content());
+        }
+        if (message.toolCallId() != null) {
+            map.put("tool_call_id", message.toolCallId());
+        }
+        if (message.toolCalls() != null && !message.toolCalls().isEmpty()) {
+            map.put("tool_calls", message.toolCalls().stream().map(tc -> Map.of(
+                    "id", tc.id(),
+                    "type", "function",
+                    "function", Map.of(
+                            "name", tc.name(),
+                            "arguments", tc.argumentsJson() != null ? tc.argumentsJson() : "{}"
+                    )
+            )).toList());
+        }
+        return map;
+    }
+
+    private Map<String, Object> toToolMap(LlmToolDefinition def) {
+        return Map.of(
+                "type", "function",
+                "function", Map.of(
+                        "name", def.name(),
+                        "description", def.description(),
+                        "parameters", def.parameters()
+                )
+        );
+    }
+
+    private LlmResponse parseResponse(String responseBody) {
+        try {
+            JsonNode root = objectMapper.readTree(responseBody);
+            JsonNode choices = root.path("choices");
+            if (!choices.isArray() || choices.isEmpty()) {
+                throw new AiProviderException("AI provider returned no choices");
+            }
+            JsonNode first = choices.get(0);
+            JsonNode message = first.path("message");
+            String finishReason = first.path("finish_reason").isMissingNode()
+                    ? null : first.path("finish_reason").asText(null);
+            String content = message.path("content").isNull() || message.path("content").isMissingNode()
+                    ? null : message.path("content").asText(null);
+
+            List<LlmToolCall> toolCalls = new ArrayList<>();
+            JsonNode rawToolCalls = message.path("tool_calls");
+            if (rawToolCalls.isArray()) {
+                for (JsonNode tc : rawToolCalls) {
+                    String id = tc.path("id").asText("");
+                    JsonNode fn = tc.path("function");
+                    String name = fn.path("name").asText("");
+                    JsonNode argsNode = fn.path("arguments");
+                    String argsJson = argsNode.isString() ? argsNode.asText("{}") : argsNode.toString();
+                    if (!name.isBlank()) {
+                        toolCalls.add(new LlmToolCall(
+                                id.isBlank() ? "call_" + toolCalls.size() : id,
+                                name,
+                                argsJson
+                        ));
+                    }
+                }
+            }
+
+            return new LlmResponse(content, List.copyOf(toolCalls), finishReason);
+        } catch (AiProviderException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new AiProviderException("Failed to parse AI provider response", ex);
+        }
+    }
+}

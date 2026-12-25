@@ -1,7 +1,7 @@
 # Tomato Live: Order Dispatch and Live Tracking Backend
 
 ## Overview
-Backend service for the Tomato Live platform, handling authentication, order management, payment webhooks, rider location ingestion, asynchronous rider dispatch, and (upcoming) live tracking and AI support.
+Backend service for the Tomato Live platform, handling authentication, order management, payment webhooks, rider location ingestion, asynchronous rider dispatch, real-time SSE tracking with dynamic ETA, and grounded AI customer support.
 
 ## Technology Stack
 - **Java 21** with **Spring Boot 4.1.3**
@@ -23,6 +23,8 @@ Backend service for the Tomato Live platform, handling authentication, order man
 - `rider` - Rider entity, capacity queries, atomic Redis GEO + last-seen Lua ingestion & nearest-rider search
 - `restaurant` - Restaurant entity and repository
 - `dispatch` - Redis Streams async dispatch worker, offer creation, 30s expiration sweeper, atomic acceptance, DB recovery
+- `tracking` - Real-time SSE tracking (`SseEmitter`), post-commit & location listeners, heartbeat scheduler, Haversine ETA calculation
+- `support` - Deterministic operational delay classification, 4 read-only backend tools, OpenAI-compatible tool-calling client, grounded fallback support API
 
 ## Local Setup
 
@@ -59,6 +61,18 @@ Copy `.env.example` to `.env` and configure values (`.env` is git-ignored):
 | `DISPATCH_CONSUMER_ENABLED` | Enable Redis Stream consumer (`true`/`false`) | `true` |
 | `EVAL_MODE` | Enable `POST /api/eval/actors` (`true`/`false`) | `false` |
 | `SPRING_PROFILES_ACTIVE` | Active Spring profile (`default` or `prod`) | `default` |
+| `ETA_AVERAGE_SPEED_KMH` | Average rider speed for Haversine ETA (km/h) | `20.0` |
+| `TRACKING_SSE_TIMEOUT_MS` | SSE connection timeout (ms) | `1800000` (30m) |
+| `TRACKING_HEARTBEAT_MS` | SSE heartbeat interval (ms) | `15000` (15s) |
+| `AI_ENABLED` | Enable external OpenAI-compatible LLM support | `false` |
+| `AI_BASE_URL` | Base URL for OpenAI-compatible `/chat/completions` | `https://api.openai.com/v1` |
+| `AI_API_KEY` | Bearer API key for configured AI provider | `""` |
+| `AI_MODEL` | LLM model identifier | `gpt-4o-mini` |
+| `AI_TIMEOUT_SECONDS` | HTTP timeout for AI provider calls (seconds) | `10` |
+| `RESTAURANT_DELAY_MINUTES` | Threshold before classifying `RESTAURANT_DELAY` | `20` |
+| `DISPATCH_DELAY_MINUTES` | Threshold for unassigned `READY` dispatch delay | `5` |
+| `PICKUP_DELAY_MINUTES` | Threshold for assigned rider pickup delay | `10` |
+| `DELIVERY_DELAY_MINUTES` | Threshold for `PICKED_UP` delivery delay | `30` |
 
 > **Competition Deployment Note:** Production deployments using `SPRING_PROFILES_ACTIVE=prod` must supply:
 > - `EVAL_MODE=true` (required by competition evaluator; disabled by default)
@@ -184,6 +198,33 @@ Response:
 - Offers expire after `30` seconds (`expires_at`). `acceptOffer` enforces the exact expiration boundary itself (`409` when `now >= expires_at`), and `OfferExpirationService` sweeps expired `PENDING` offers, marks them `EXPIRED`, and re-queues the order after commit for the next eligible rider.
 - `DispatchRecoveryService` periodically reconciles `READY` unassigned orders without a valid `PENDING` offer (covering Redis outages, consumer crashes, and no-rider backoff retries).
 
+### M5 — Real-Time Order Tracking (SSE) & ETA
+Subscribe as the owning `CUSTOMER` or `ADMIN`:
+```bash
+curl -N http://localhost:8080/api/orders/<ORDER_UUID>/track \
+  -H "Authorization: Bearer <CUSTOMER_JWT>"
+```
+- Streams `text/event-stream` (`Cache-Control: no-cache`, `X-Accel-Buffering: no`) via Spring `SseEmitter`.
+- Emits an immediate `snapshot` on connect/reconnect, followed by `status_changed`, `rider_assigned`, `location_updated`, `heartbeat` (~15s), and terminal `delivered` / `cancelled` events that close the stream.
+- **Dynamic ETA (`EtaService`)**: Straight-line Haversine distance (`ceil(distance_km / ETA_AVERAGE_SPEED_KMH * 60)`). Before pickup: rider -> restaurant + restaurant -> customer. After pickup: rider -> customer. `DELIVERED` returns `0`; `CANCELLED`, offline riders, and missing coordinates return `null`. *(Straight-line estimate only; does not model road networks or traffic.)*
+- **Single-instance note**: Uses an in-memory subscriber registry; multi-instance horizontal scaling would add Redis Pub/Sub fan-out.
+
+### M7 — Grounded AI Customer Support
+Ask about an order as the owning `CUSTOMER` or `ADMIN`:
+```bash
+curl -X POST http://localhost:8080/api/support/ask \
+  -H "Authorization: Bearer <CUSTOMER_JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{"order_id":"<ORDER_UUID>","question":"Where is my order?"}'
+```
+Operations delay inspection (`ADMIN` only):
+```bash
+curl http://localhost:8080/api/support/ops/orders/<ORDER_UUID>/delay \
+  -H "Authorization: Bearer <ADMIN_JWT>"
+```
+- **Tools (proposed read-only names, bound strictly to authorized `order_id`)**: `get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`.
+- **Grounding & Fallback**: Structured fields (`status`, `eta_minutes`, `delay_reason`) always come from PostgreSQL/Redis backend services. Unconfigured, timed-out, unavailable, or contradictory LLM responses return `source: "FACTUAL_FALLBACK"` with deterministic answers; grounded tool-assisted runs return `source: "AI_TOOL_CALLS"`.
+
 ### Evaluation Actors (`EVAL_MODE=true`)
 ```bash
 curl -X POST http://localhost:8080/api/eval/actors \
@@ -211,9 +252,9 @@ mvn test -Dtest=DispatchLoadIntegrationTest
 | M2 | Order state machine & idempotent creation | ✅ Complete |
 | M3 | Rider locations (Redis GEO + ZSET + Lua cleanup + nearest search) | ✅ Complete |
 | M4 | Asynchronous dispatch (Redis Streams, 30s expiry, atomic accept, recovery) | ✅ Complete |
-| M5 | Live tracking (SSE + ETA) | ❌ Not yet |
+| M5 | Live tracking (SSE + Haversine ETA) | ✅ Complete |
 | M6 | Payments (HMAC-SHA256 signed webhook, 409 replay rejection) | ✅ Complete |
-| M7 | AI support | ❌ Not yet |
+| M7 | AI support (4 read-only tools, delay classification, grounded fallback) | ✅ Complete (`FACTUAL_FALLBACK` active when `AI_ENABLED=false`; tool calling verified via mock HTTP provider) |
 
 ## AI Usage Log
 
@@ -223,3 +264,4 @@ mvn test -Dtest=DispatchLoadIntegrationTest
 | 2026-12-22 | Fixed RiderRepository/PaymentEvent/timezone; implemented M1 JWT auth, error handling, eval actors, OpenAPI | Antigravity |
 | 2026-12-23 | Code review fixes, V2 migration, M2 order state machine, M6 signed webhook, M3 Redis rider locations, tests & docs | Antigravity |
 | 2026-12-24 | Review fixes (409 webhook replay, atomic Redis stale cleanup, auth ordering, prod eval flag), V3 migration, M4 Redis Streams dispatch engine, G1 concurrency & load tests | Antigravity |
+| 2026-12-25 | M5 SSE live tracking + Haversine ETA, M7 delay classification + OpenAI-compatible tool calling + grounded fallback, unit/integration/E2E tests & docs | Antigravity |

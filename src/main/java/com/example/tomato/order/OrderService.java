@@ -194,6 +194,7 @@ public class OrderService {
         if (target == OrderStatus.READY) {
             eventPublisher.publishEvent(new OrderReadyEvent(order.getId()));
         }
+        eventPublisher.publishEvent(new OrderStatusChangedEvent(order.getId(), target));
 
         return OrderResponse.from(order);
     }
