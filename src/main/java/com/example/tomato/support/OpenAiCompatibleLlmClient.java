@@ -16,6 +16,9 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -94,34 +97,60 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
             response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            throw new AiProviderException("AI provider request was interrupted", ex);
+            throw new AiProviderException("AI provider request was interrupted", ex, 0, null, false, false);
         } catch (HttpTimeoutException ex) {
             log.warn("AI provider request timed out after {}s", timeout.toSeconds());
-            throw new AiProviderException("AI provider request timed out", ex);
+            throw new AiProviderException("AI provider request timed out", ex, 0, null, false, true);
         } catch (IOException ex) {
             log.warn("AI provider communication failure: {}", ex.getClass().getSimpleName());
-            throw new AiProviderException("AI provider request failed", ex);
+            throw new AiProviderException("AI provider request failed", ex, 0, null, true, false);
         }
 
         int statusCode = response.statusCode();
         if (statusCode < 200 || statusCode >= 300) {
+            Long retryAfterSeconds = parseRetryAfterSeconds(
+                    response.headers().firstValue("Retry-After").orElse(null));
             if (statusCode == 429) {
-                log.warn("AI provider rate limit or quota exceeded (HTTP 429)");
-                throw new AiProviderException("AI provider rate limit or quota exceeded (HTTP 429)");
+                log.warn("AI provider rate limit or quota exceeded (HTTP 429, retry_after_s={})", retryAfterSeconds);
+                throw new AiProviderException(
+                        "AI provider rate limit or quota exceeded (HTTP 429)", null, 429, retryAfterSeconds, false, false);
             }
             if (statusCode == 401 || statusCode == 403) {
                 log.warn("AI provider authentication/authorization failed (HTTP {})", statusCode);
-                throw new AiProviderException("AI provider authentication failed (HTTP " + statusCode + ")");
+                throw new AiProviderException(
+                        "AI provider authentication failed (HTTP " + statusCode + ")", null, statusCode, null, false, false);
             }
             if (statusCode >= 500) {
+                boolean retryable = statusCode == 502 || statusCode == 503 || statusCode == 504;
                 log.warn("AI provider temporarily unavailable (HTTP {})", statusCode);
-                throw new AiProviderException("AI provider temporarily unavailable (HTTP " + statusCode + ")");
+                throw new AiProviderException(
+                        "AI provider temporarily unavailable (HTTP " + statusCode + ")", null, statusCode, retryAfterSeconds, retryable, false);
             }
             log.warn("AI provider returned non-success status code {}", statusCode);
-            throw new AiProviderException("AI provider returned HTTP " + statusCode);
+            throw new AiProviderException(
+                    "AI provider returned HTTP " + statusCode, null, statusCode, null, false, false);
         }
 
         return parseResponse(response.body());
+    }
+
+    static Long parseRetryAfterSeconds(String headerValue) {
+        if (headerValue == null || headerValue.isBlank()) {
+            return null;
+        }
+        String trimmed = headerValue.trim();
+        try {
+            long seconds = Long.parseLong(trimmed);
+            return seconds > 0 ? Math.min(seconds, 300L) : null;
+        } catch (NumberFormatException ignored) {
+        }
+        try {
+            Instant retryInstant = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            long diff = Duration.between(Instant.now(), retryInstant).getSeconds();
+            return diff > 0 ? Math.min(diff, 300L) : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private String normalizeEndpoint(String rawBaseUrl) {

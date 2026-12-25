@@ -13,7 +13,8 @@ Tomato Live is a single-deployable Spring Boot 4.1.3 (Java 21) backend backed by
 | M4 Dispatch Engine (`dispatch`) | Implemented | Redis Streams async queue, 30s offer expiry, atomic row-locked acceptance, DB recovery |
 | M6 Signed Payment Webhook (`payment`) | Implemented | Raw-body HMAC-SHA256 verification, 409 replay/conflict rejection, `payment_events` audit |
 | M5 Live Tracking (`tracking`) | Implemented | SSE `SseEmitter`, post-commit domain events, async rider location fan-out, Haversine ETA |
-| M7 AI Support (`support`) | Implemented | Deterministic delay classifier, 4 read-only backend tools, OpenAI-compatible client, grounded fallback |
+| M7 AI Support (`support`) | Implemented | Deterministic delay classifier, 4 read-only backend tools, Gemini `thought_signature` client, concurrency/RPM guard, grounded fallback |
+| Bonus Rate Limiting (`ratelimit`) | Implemented | Redis atomic Lua fixed-window filter (`429` + `Retry-After`), per-user authenticated keys, invalid webhook abuse throttling |
 
 ## Redis Streams Dispatch Architecture
 
@@ -111,14 +112,17 @@ sequenceDiagram
 - **Haversine ETA (`EtaService`)**: Straight-line distance (`R = 6371 km`, `ceil(km / speed_kmh * 60)`). Does not model road topology or live traffic. Returns `null` with an explanatory reason when the rider is unassigned, offline (`>= 60s`), or coordinates are missing; returns `0` for `DELIVERED`.
 
 ### 6. Grounded AI Support & Operational Delay Classification (M7)
-- **No Long DB Transactions During LLM Calls**: Ownership and initial backend facts load in a short read-only `TransactionTemplate` *before* calling `LlmClient.chat`, and each tool call runs its own brief read-only lookup.
-- **Google Gemini Compatibility**: `OpenAiCompatibleLlmClient` supports Gemini's OpenAI-compatible `/v1beta/openai/chat/completions` endpoint, preserves `extra_content.google.thought_signature` verbatim across multi-turn tool calls, avoids unsupported `additionalProperties` restrictions in tool schemas, and translates `HttpTimeoutException`, HTTP `429` quota, `401`/`403` auth, and `5xx` errors into `AiProviderException` for seamless `FACTUAL_FALLBACK`.
-- **Strict Authorization Binding**: `SupportToolExecutor` only exposes 4 read-only tools (`get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`) and rejects any tool argument whose `order_id` does not match the caller's authorized `orderId`.
-- **Response Grounding**: `SupportService` populates `status`, `eta_minutes`, and `delay_reason` directly from backend services and replaces blank, tool-skipping, timed-out, failing, or contradictory LLM text with `FACTUAL_FALLBACK`.
+- **No Long DB Transactions During LLM Calls**: Ownership and initial backend facts load in a short read-only `TransactionTemplate` *before* acquiring AI concurrency slots or calling `LlmClient.chat`, and each tool call runs its own brief read-only lookup.
+- **Google Gemini Compatibility & Quota Protection**: `OpenAiCompatibleLlmClient` preserves `extra_content.google.thought_signature` across multi-turn tool calls and parses `Retry-After` headers. `AiRateLimitCoordinator` enforces per-instance concurrency (`Semaphore` + `AI_ACQUIRE_TIMEOUT_MS`), sliding-window per-minute provider call budgets (`AI_MAX_PROVIDER_REQUESTS_PER_MINUTE`), `429` cooldown windows, bounded jittered retries on `502/503/504`, and overall request time budgets before degrading cleanly to `FACTUAL_FALLBACK`. *(Multi-instance deployments should move provider RPM counters and cooldown state to Redis alongside `RateLimitService`.)*
+- **Strict Authorization Binding & Accuracy**: `SupportToolExecutor` only exposes 4 read-only tools bound to the pre-authorized `orderId`. Recorded cancellation reasons are sanitized as untrusted data (excluding internal notes), READY assignments avoid unsupported movement claims, and `isAnswerGrounded` rejects invented ETAs, traffic/weather claims, pre-`PICKED_UP` pickup claims, or fabricated cancellation reasons.
 
-### 7. Known Limitations & Trade-offs
-- **Single-instance SSE registry & Redis assumption**: In-memory `SseEmitter` subscriptions work cleanly for a single-instance deployment; scaling to multiple app instances would require Redis Pub/Sub event broadcasting across nodes. No historical event replay buffer is kept beyond sending a fresh `snapshot` on reconnect.
-- **External LLM latency, quota & model availability**: Live Gemini calls depend on external network latency, project quota (`429`), and transient availability (`503`). `gemini-3.5-flash-lite` completed 2-turn tool calling cleanly within `AI_TIMEOUT_SECONDS=20`, whereas `gemini-helium` exceeded 20–30s timeouts and saw transient `503` load errors; unit/integration tests remain decoupled via mocked HTTP (`AiToolCallingTest`) while live verification uses `scripts/test_gemini.py`.
+### 7. Performance Optimizations & API Rate Limiting
+- **GEO-Scoped Freshness & Lock Reduction**: `RiderLocationService.findNearestEligibleRiders` uses batched Redis `ZMSCORE` limited to `GEOSEARCH` candidates instead of fetching all global online riders (`ZRANGEBYSCORE`), and `DispatchService.dispatchOrder` performs pickup coordinate + Redis candidate lookup *before* acquiring PostgreSQL row locks (`Order -> Rider -> DispatchOffer`). Location pings and offer polls verify rider ownership via scalar UUID projection (`findOwnerUserIdByRiderId`).
+- **Redis Atomic API Rate Limiting (`ratelimit`)**: `ApiRateLimitFilter` executes a Lua `INCR`/`PEXPIRE`/`PTTL` check after `JwtAuthenticationFilter` (keying by `user:<id>` for authenticated routes and `remoteAddr` for unauthenticated routes with `trustProxyHeaders=false`), failing open on Redis outage by default and throttling only invalid webhook requests so valid retries continue uninterrupted.
+
+### 8. Known Limitations & Trade-offs
+- **Single-instance SSE & AI quota registry**: In-memory `SseEmitter` subscriptions and `AiRateLimitCoordinator` target a single application replica; scaling horizontally requires Redis Pub/Sub SSE fan-out and Redis-backed AI provider quota tracking.
+- **Simulated vs. real external LLM / travel speed**: `scripts/simulator.py` verifies `300/300` orders across 100 moving riders in 120s submission + 66.76s drain using `15x` simulated travel speed acceleration; live Gemini (`gemini-3.5-flash-lite`) verification is decoupled in `scripts/test_gemini.py` (`4.6s` avg) while automated Maven tests remain cost-free and deterministic.
 
 ## Competition Walkthrough Q&A
 

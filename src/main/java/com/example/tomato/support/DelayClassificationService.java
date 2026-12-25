@@ -87,10 +87,15 @@ public class DelayClassificationService {
                     "Order has already been delivered.", List.copyOf(evidence), now);
 
             case CANCELLED -> {
-                findLatestCancelReason(history).ifPresent(r -> evidence.add("Cancellation note: " + r));
+                String cancelReason = findLatestCustomerVisibleCancelReason(history).orElse(null);
+                if (cancelReason != null) {
+                    evidence.add("Recorded cancellation reason: " + cancelReason);
+                } else {
+                    evidence.add("No customer-visible cancellation reason recorded.");
+                }
                 yield new DelayClassificationResult(
                         order.getId(), order.getStatus(), DelayReason.CANCELLED, minutesInState, false,
-                        "Order has been cancelled.", List.copyOf(evidence), now);
+                        "Order has been cancelled.", List.copyOf(evidence), now, cancelReason);
             }
 
             case PLACED -> classifyPlaced(order, minutesInState, evidence, now);
@@ -177,7 +182,7 @@ public class DelayClassificationService {
             }
             return new DelayClassificationResult(
                     order.getId(), order.getStatus(), DelayReason.ON_TIME, minutesSinceAssign, false,
-                    "Order is ready and the assigned rider is heading to the restaurant for pickup.",
+                    "Order is ready and a rider has been assigned for pickup.",
                     List.copyOf(evidence), now);
         }
 
@@ -294,13 +299,46 @@ public class DelayClassificationService {
                         : (order.getCreatedAt() != null ? order.getCreatedAt() : fallback));
     }
 
-    private Optional<String> findLatestCancelReason(List<OrderStatusHistory> history) {
+    public static Optional<String> findLatestCustomerVisibleCancelReason(List<OrderStatusHistory> history) {
         for (int i = history.size() - 1; i >= 0; i--) {
             OrderStatusHistory item = history.get(i);
-            if (item.getToStatus() == OrderStatus.CANCELLED && item.getReason() != null && !item.getReason().isBlank()) {
-                return Optional.of(item.getReason());
+            if (item.getToStatus() == OrderStatus.CANCELLED) {
+                Optional<String> sanitized = sanitizeCustomerVisibleReason(item.getReason());
+                if (sanitized.isPresent()) {
+                    return sanitized;
+                }
             }
         }
         return Optional.empty();
+    }
+
+    public static Optional<String> sanitizeCustomerVisibleReason(String rawReason) {
+        if (rawReason == null) {
+            return Optional.empty();
+        }
+        String cleaned = rawReason
+                .replaceAll("[\\p{Cntrl}]+", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (cleaned.isEmpty()) {
+            return Optional.empty();
+        }
+        String lower = cleaned.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("[internal]")
+                || lower.startsWith("internal:")
+                || lower.startsWith("system:")
+                || lower.startsWith("debug:")
+                || lower.contains("ignore previous")
+                || lower.contains("ignore all instructions")
+                || lower.contains("system prompt")
+                || lower.contains("password")
+                || lower.contains("jwt")
+                || lower.contains("secret")) {
+            return Optional.empty();
+        }
+        if (cleaned.length() > 200) {
+            cleaned = cleaned.substring(0, 200).trim();
+        }
+        return Optional.of(cleaned);
     }
 }

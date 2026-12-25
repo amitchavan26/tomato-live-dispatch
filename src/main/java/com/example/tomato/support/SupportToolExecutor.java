@@ -164,9 +164,8 @@ public class SupportToolExecutor {
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("from_status", h.getFromStatus() != null ? h.getFromStatus().name() : null);
                     entry.put("to_status", h.getToStatus().name());
-                    if (h.getReason() != null && !h.getReason().isBlank()) {
-                        entry.put("reason", h.getReason());
-                    }
+                    DelayClassificationService.sanitizeCustomerVisibleReason(h.getReason())
+                            .ifPresent(r -> entry.put("reason", r));
                     entry.put("timestamp", h.getCreatedAt() != null ? h.getCreatedAt().toString() : null);
                     return entry;
                 })
@@ -178,6 +177,10 @@ public class SupportToolExecutor {
         result.put("payment_status", order.getPaymentStatus().name());
         result.put("rider_assigned", order.getRider() != null);
         result.put("rider_id", order.getRider() != null ? order.getRider().getId().toString() : null);
+        if (order.getStatus() == com.example.tomato.order.OrderStatus.CANCELLED) {
+            result.put("cancellation_reason",
+                    DelayClassificationService.findLatestCustomerVisibleCancelReason(history).orElse(null));
+        }
         result.put("created_at", order.getCreatedAt() != null ? order.getCreatedAt().toString() : null);
         result.put("updated_at", order.getUpdatedAt() != null ? order.getUpdatedAt().toString() : null);
         result.put("status_history", timeline);
@@ -241,6 +244,9 @@ public class SupportToolExecutor {
         result.put("minutes_in_current_state", classification.minutesInCurrentState());
         result.put("delayed", classification.delayed());
         result.put("summary", classification.summary());
+        if (classification.cancellationReason() != null) {
+            result.put("cancellation_reason", classification.cancellationReason());
+        }
         result.put("evidence", classification.evidence());
         result.put("evaluated_at", classification.evaluatedAt().toString());
         return result;

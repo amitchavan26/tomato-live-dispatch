@@ -24,7 +24,8 @@ Backend service for the Tomato Live platform, handling authentication, order man
 - `restaurant` - Restaurant entity and repository
 - `dispatch` - Redis Streams async dispatch worker, offer creation, 30s expiration sweeper, atomic acceptance, DB recovery
 - `tracking` - Real-time SSE tracking (`SseEmitter`), post-commit & location listeners, heartbeat scheduler, Haversine ETA calculation
-- `support` - Deterministic operational delay classification, 4 read-only backend tools, OpenAI-compatible tool-calling client, grounded fallback support API
+- `support` - Deterministic operational delay classification, 4 read-only backend tools, OpenAI-compatible/Gemini tool-calling client, concurrency & RPM protection, grounded fallback support API
+- `ratelimit` - Redis atomic Lua API rate limiter (`ApiRateLimitFilter`, `RateLimitService`) with `429` + `Retry-After` and invalid webhook abuse protection
 
 ## Local Setup
 
@@ -39,12 +40,13 @@ Copy `.env.example` to `.env` and configure values (`.env` is git-ignored):
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `SERVER_PORT` | HTTP server port | `8080` |
-| `POSTGRES_URL` | PostgreSQL JDBC URL | `jdbc:postgresql://localhost:5432/tomato?currentSchema=tomato` |
+| `SERVER_PORT` / `PORT` | HTTP server port (`PORT` takes precedence for cloud hosts) | `8080` |
+| `POSTGRES_URL` | PostgreSQL JDBC URL (add `&sslmode=require` on hosted TLS DBs) | `jdbc:postgresql://localhost:5432/tomato?currentSchema=tomato` |
 | `POSTGRES_USER` | PostgreSQL username | `postgres` |
 | `POSTGRES_PASSWORD` | PostgreSQL password | `postgres_password` |
-| `REDIS_HOST` | Redis hostname | `localhost` |
-| `REDIS_PORT` | Redis port | `6379` |
+| `REDIS_URL` | Optional full Redis URI (`redis://` or `rediss://`) overriding host/port | `""` |
+| `REDIS_HOST` / `REDIS_PORT` | Local Redis hostname & port when `REDIS_URL` is blank | `localhost` / `6379` |
+| `REDIS_PASSWORD` / `REDIS_SSL` | Redis auth password & TLS flag | `""` / `false` |
 | `JWT_SECRET` | Secret used to sign HS256 JWTs (>= 32 bytes in prod) | `change-me-dev-only` |
 | `JWT_EXPIRATION` | JWT expiration in milliseconds | `86400000` (24h) |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 secret for payment webhooks | `change-me-dev-only` |
@@ -69,6 +71,22 @@ Copy `.env.example` to `.env` and configure values (`.env` is git-ignored):
 | `AI_API_KEY` | Bearer API key for configured AI provider | `""` |
 | `AI_MODEL` | LLM model identifier | `gpt-4o-mini` |
 | `AI_TIMEOUT_SECONDS` | HTTP timeout for AI provider calls (seconds) | `10` |
+| `AI_MAX_CONCURRENT_REQUESTS` | Max concurrent in-flight AI support requests | `2` |
+| `AI_MAX_PROVIDER_REQUESTS_PER_MINUTE` | Sliding-window provider call budget (all turns) | `10` |
+| `AI_ACQUIRE_TIMEOUT_MS` | Concurrency wait timeout before fallback (ms) | `250` |
+| `AI_RATE_LIMIT_COOLDOWN_SECONDS` | Default cooldown on HTTP `429` when `Retry-After` absent | `60` |
+| `AI_MAX_RETRIES` | Max retries with jittered backoff for `502/503/504` | `1` |
+| `AI_REQUEST_BUDGET_SECONDS` | Overall time budget per support request (seconds) | `25` |
+| `RATE_LIMIT_ENABLED` | Enable Redis atomic API rate limiter (`true`/`false`) | `true` |
+| `RATE_LIMIT_TRUST_PROXY_HEADERS` | Trust `X-Forwarded-For` (keep `false` unless behind trusted proxy) | `false` |
+| `RATE_LIMIT_FAIL_OPEN` | Allow requests if Redis rate-limit check is unavailable | `true` |
+| `RATE_LIMIT_AUTH_PER_MIN` | Login/register limit per client IP per window | `600` |
+| `RATE_LIMIT_ORDERS_PER_MIN` | `POST /api/orders` limit per customer user | `120` |
+| `RATE_LIMIT_SUPPORT_PER_MIN` | `POST /api/support/ask` limit per user | `30` |
+| `RATE_LIMIT_EVAL_PER_MIN` | `POST /api/eval/actors` limit per client IP | `30` |
+| `RATE_LIMIT_RIDER_OFFERS_PER_MIN` | `GET /api/riders/{id}/offers` limit per rider user | `300` |
+| `RATE_LIMIT_RIDER_LOCATION_PER_MIN` | `POST /api/riders/{id}/location` limit per rider user | `60` |
+| `RATE_LIMIT_WEBHOOK_INVALID_PER_MIN` | Invalid webhook attempt limit per IP | `30` |
 | `RESTAURANT_DELAY_MINUTES` | Threshold before classifying `RESTAURANT_DELAY` | `20` |
 | `DISPATCH_DELAY_MINUTES` | Threshold for unassigned `READY` dispatch delay | `5` |
 | `PICKUP_DELAY_MINUTES` | Threshold for assigned rider pickup delay | `10` |
@@ -223,8 +241,14 @@ curl http://localhost:8080/api/support/ops/orders/<ORDER_UUID>/delay \
   -H "Authorization: Bearer <ADMIN_JWT>"
 ```
 - **Tools (proposed read-only names, bound strictly to authorized `order_id`)**: `get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`.
-- **Google Gemini Integration (OpenAI-Compatible Endpoint)**: Configured via `AI_ENABLED=true`, `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`, `AI_API_KEY` (env-only), and `AI_MODEL=gemini-3.5-flash-lite`. [OpenAiCompatibleLlmClient.java](file:///d:/Live%20Projects/tomato-live-dispatch/src/main/java/com/example/tomato/support/OpenAiCompatibleLlmClient.java) preserves `extra_content.google.thought_signature` across multi-turn tool calls and handles timeouts, `429` rate limits, `401`/`403` auth errors, and `5xx` responses cleanly. *(Note: `gemini-helium` was available on the project but repeatedly exceeded 20–30s timeouts or returned 503 high-demand errors; `gemini-3.5-flash-lite` responded in ~1–2s per turn.)*
-- **Grounding & Fallback**: Structured fields (`status`, `eta_minutes`, `delay_reason`) always come from PostgreSQL/Redis backend services. Unconfigured, timed-out, rate-limited, unavailable, or contradictory LLM responses return `source: "FACTUAL_FALLBACK"` with deterministic answers; grounded tool-assisted runs return `source: "AI_TOOL_CALLS"`.
+- **Google Gemini Integration (OpenAI-Compatible Endpoint)**: Configured via `AI_ENABLED=true`, `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`, `AI_API_KEY` (env-only), and `AI_MODEL=gemini-3.5-flash-lite`. [OpenAiCompatibleLlmClient.java](file:///d:/Live%20Projects/tomato-live-dispatch/src/main/java/com/example/tomato/support/OpenAiCompatibleLlmClient.java) preserves `extra_content.google.thought_signature` across multi-turn tool calls, while [AiRateLimitCoordinator.java](file:///d:/Live%20Projects/tomato-live-dispatch/src/main/java/com/example/tomato/support/AiRateLimitCoordinator.java) enforces concurrency limits (`AI_MAX_CONCURRENT_REQUESTS`), sliding-window provider RPM budgets, `Retry-After` cooldowns on `429`, bounded jittered retries on transient `5xx`, and an overall request time budget.
+- **Accuracy & Grounding**: Customer-visible cancellation reasons from `order_status_history` are sanitized as untrusted data and surfaced in fallback & tools (or `"A cancellation reason was not recorded."` when absent); READY-assigned responses avoid unsupported movement claims (`"a rider has been assigned for pickup"`). Structured fields (`status`, `eta_minutes`, `delay_reason`) come strictly from PostgreSQL/Redis, and ungrounded/failed responses return `source: "FACTUAL_FALLBACK"`.
+- **Admin AI Metrics**: `GET /api/support/ops/metrics` (`ADMIN` only) exposes request, provider-call, `429`/`503`/timeout, fallback, and latency counters without secrets.
+
+### Bonus — Configurable Redis API Rate Limiting
+- [ApiRateLimitFilter.java](file:///d:/Live%20Projects/tomato-live-dispatch/src/main/java/com/example/tomato/ratelimit/ApiRateLimitFilter.java) + [RateLimitService.java](file:///d:/Live%20Projects/tomato-live-dispatch/src/main/java/com/example/tomato/ratelimit/RateLimitService.java) execute an atomic Redis Lua `INCR`/`PEXPIRE`/`PTTL` limiter after JWT authentication.
+- Keys authenticated endpoints (`POST /api/orders`, `POST /api/support/ask`, `POST /api/riders/{id}/location`, `GET /api/riders/{id}/offers`) per `user:<id>` so shared NAT/evaluator IPs never collide across actors, while unauthenticated routes key by `remoteAddr` (ignoring `X-Forwarded-For` unless `RATE_LIMIT_TRUST_PROXY_HEADERS=true`).
+- Valid payment webhook retries remain allowed while excessive invalid webhook requests (`401`/`400`) are throttled (`RATE_LIMIT_WEBHOOK_INVALID_PER_MIN`). Limit breaches return `HTTP 429`, `Retry-After`, and standard `ErrorResponse`.
 
 ### Evaluation Actors (`EVAL_MODE=true`)
 ```bash
@@ -246,7 +270,16 @@ mvn test -Dtest=DispatchLoadIntegrationTest
 
 # Optional live Google Gemini verification (requires AI_ENABLED=true, AI_API_KEY, EVAL_MODE=true on running stack)
 python scripts/test_gemini.py --base-url http://localhost:8080
+
+# G2 moving-rider simulator & 300-order stress test (stdlib Python, 15x travel acceleration)
+python scripts/simulator.py --riders 10 --orders 20 --duration 30
+python scripts/simulator.py --riders 100 --orders 200 --duration 120
+python scripts/simulator.py --riders 100 --orders 300 --duration 120
 ```
+
+## Performance & Deployment Readiness
+- **G2 & 300-Order Stress Results**: See [PERFORMANCE_REPORT.md](file:///d:/Live%20Projects/tomato-live-dispatch/reports/PERFORMANCE_REPORT.md). With optimizations and Redis rate limiting enabled, 300 orders / 100 riders over 120s completed `300/300` deliveries (`42,709` requests at `228.89 RPS`, server dispatch `avg=14.81 ms`, `p95=35.59 ms`, `p99=58.06 ms`, `0` duplicates, `0` capacity violations, `0` 5xx).
+- **Cloud Deployment**: See [DEPLOYMENT.md](file:///d:/Live%20Projects/tomato-live-dispatch/DEPLOYMENT.md) and [docker-compose.prod.yml](file:///d:/Live%20Projects/tomato-live-dispatch/docker-compose.prod.yml) for `PORT`, PostgreSQL TLS, `REDIS_URL`/`REDIS_SSL`, `HEALTHCHECK`, and single-instance SSE proxy instructions.
 
 ## Feature Status
 
@@ -258,7 +291,8 @@ python scripts/test_gemini.py --base-url http://localhost:8080
 | M4 | Asynchronous dispatch (Redis Streams, 30s expiry, atomic accept, recovery) | ✅ Complete |
 | M5 | Live tracking (SSE + Haversine ETA) | ✅ Complete |
 | M6 | Payments (HMAC-SHA256 signed webhook, 409 replay rejection) | ✅ Complete |
-| M7 | AI support (4 read-only tools, delay classification, Gemini OpenAI-compat + fallback) | ✅ Complete (`AI_TOOL_CALLS` verified live with Google Gemini `gemini-3.5-flash-lite`; `FACTUAL_FALLBACK` when disabled/unavailable) |
+| M7 | AI support (4 read-only tools, delay classification, Gemini OpenAI-compat, RPM/concurrency protection & fallback) | ✅ Complete |
+| Bonus | Configurable Redis atomic API rate limiting (`429` + `Retry-After`) & cloud deployment prep | ✅ Complete |
 
 ## AI Usage Log
 
@@ -268,4 +302,4 @@ python scripts/test_gemini.py --base-url http://localhost:8080
 | 2026-12-22 | Fixed RiderRepository/PaymentEvent/timezone; implemented M1 JWT auth, error handling, eval actors, OpenAPI | Antigravity |
 | 2026-12-23 | Code review fixes, V2 migration, M2 order state machine, M6 signed webhook, M3 Redis rider locations, tests & docs | Antigravity |
 | 2026-12-24 | Review fixes (409 webhook replay, atomic Redis stale cleanup, auth ordering, prod eval flag), V3 migration, M4 Redis Streams dispatch engine, G1 concurrency & load tests | Antigravity |
-| 2026-12-25 | M5 SSE live tracking + Haversine ETA, M7 delay classification + OpenAI-compatible & Google Gemini (`thought_signature`) tool calling + grounded fallback, `scripts/test_gemini.py`, unit/integration/E2E tests & docs | Antigravity |
+| 2026-12-25 | M5 SSE + ETA, M7 Gemini tool calling, AI accuracy & concurrency/RPM protection, G2 simulator & 300-order stress tests, Phase 9 dispatch optimizations, Redis API rate limiting, cloud deployment prep & docs | Antigravity |

@@ -202,7 +202,42 @@ class DelayClassificationTest {
         ));
         when(offerRepository.findByOrder(cancelled)).thenReturn(List.of());
 
-        assertThat(service.classify(cancelled).delayReason()).isEqualTo(DelayReason.CANCELLED);
+        DelayClassificationResult cancelledRes = service.classify(cancelled);
+        assertThat(cancelledRes.delayReason()).isEqualTo(DelayReason.CANCELLED);
+        assertThat(cancelledRes.cancellationReason()).isNull();
+    }
+
+    @Test
+    void cancelledWithCustomerVisibleAndInternalReasonsFiltersSafely() {
+        Order cancelled = createOrder(OrderStatus.CANCELLED, PaymentStatus.SUCCEEDED, null);
+        OrderStatusHistory internalOnly = history(cancelled, OrderStatus.PLACED, OrderStatus.CANCELLED, NOW.minusMinutes(1));
+        ReflectionTestUtils.setField(internalOnly, "reason", "[INTERNAL] restaurant api token expired");
+        when(historyRepository.findByOrderOrderByCreatedAtAsc(cancelled)).thenReturn(List.of(internalOnly));
+        when(offerRepository.findByOrder(cancelled)).thenReturn(List.of());
+
+        assertThat(service.classify(cancelled).cancellationReason()).isNull();
+
+        OrderStatusHistory customerVisible = history(cancelled, OrderStatus.PLACED, OrderStatus.CANCELLED, NOW.minusMinutes(1));
+        ReflectionTestUtils.setField(customerVisible, "reason", "restaurant was unable to fulfil the order\n\t");
+        when(historyRepository.findByOrderOrderByCreatedAtAsc(cancelled)).thenReturn(List.of(customerVisible));
+
+        assertThat(service.classify(cancelled).cancellationReason())
+                .isEqualTo("restaurant was unable to fulfil the order");
+    }
+
+    @Test
+    void readyWithAssignedRiderUsesFactualAssignmentWordingWithoutUnsupportedMovement() {
+        Rider rider = createRider();
+        Order order = createOrder(OrderStatus.READY, PaymentStatus.SUCCEEDED, rider);
+        when(historyRepository.findByOrderOrderByCreatedAtAsc(order)).thenReturn(List.of(
+                history(order, OrderStatus.ACCEPTED, OrderStatus.READY, NOW.minusMinutes(2))
+        ));
+        when(offerRepository.findByOrder(order)).thenReturn(List.of());
+        when(locationService.isOnline(rider.getId())).thenReturn(true);
+
+        DelayClassificationResult result = service.classify(order);
+        assertThat(result.summary()).contains("assigned for pickup");
+        assertThat(result.summary().toLowerCase()).doesNotContain("heading");
     }
 
     @Test

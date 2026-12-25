@@ -95,9 +95,9 @@ public class RiderLocationService {
             throw new IllegalArgumentException("Coordinates must be finite numbers");
         }
 
-        Rider rider = riderRepository.findById(riderId)
+        UUID ownerUserId = riderRepository.findOwnerUserIdByRiderId(riderId)
                 .orElseThrow(() -> new ResourceNotFoundException("Rider not found"));
-        if (!rider.getUser().getId().equals(actor.userId())) {
+        if (!ownerUserId.equals(actor.userId())) {
             throw new ForbiddenException("Cannot update location for another rider");
         }
 
@@ -206,22 +206,45 @@ public class RiderLocationService {
             return Collections.emptyList();
         }
 
-        Set<UUID> onlineIds = findOnlineRiderIds();
-        if (onlineIds.isEmpty()) {
+        List<GeoResult<RedisGeoCommands.GeoLocation<String>>> content = geoResults.getContent();
+        List<String> candidateMemberIds = new ArrayList<>(content.size());
+        for (GeoResult<RedisGeoCommands.GeoLocation<String>> r : content) {
+            String member = r.getContent().getName();
+            if (member != null && r.getContent().getPoint() != null) {
+                candidateMemberIds.add(member);
+            }
+        }
+        if (candidateMemberIds.isEmpty()) {
             return Collections.emptyList();
         }
 
+        // Batched ZMSCORE lookup scoped strictly to nearby GEO candidates instead of scanning all online riders.
+        List<Double> lastSeenScores;
+        try {
+            lastSeenScores = redisTemplate.opsForZSet()
+                    .score(LAST_SEEN_KEY, candidateMemberIds.toArray(new Object[0]));
+        } catch (DataAccessException ex) {
+            throw new ServiceUnavailableException("Location service temporarily unavailable", ex);
+        }
+        if (lastSeenScores == null || lastSeenScores.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        long nowMs = clock.millis();
         record GeoHit(UUID riderId, double lat, double lng, double distanceKm) {}
         List<GeoHit> onlineHits = new ArrayList<>();
-        for (GeoResult<RedisGeoCommands.GeoLocation<String>> r : geoResults.getContent()) {
+        int scoreIdx = 0;
+        for (GeoResult<RedisGeoCommands.GeoLocation<String>> r : content) {
             String member = r.getContent().getName();
             Point point = r.getContent().getPoint();
             if (member == null || point == null) {
                 continue;
             }
-            UUID riderId = UUID.fromString(member);
-            if (onlineIds.contains(riderId)) {
-                onlineHits.add(new GeoHit(riderId, point.getY(), point.getX(), r.getDistance().getValue()));
+            Double lastSeen = scoreIdx < lastSeenScores.size() ? lastSeenScores.get(scoreIdx) : null;
+            scoreIdx++;
+            if (lastSeen != null && (nowMs - lastSeen.longValue()) < ONLINE_TTL_MS) {
+                onlineHits.add(new GeoHit(
+                        UUID.fromString(member), point.getY(), point.getX(), r.getDistance().getValue()));
             }
         }
 

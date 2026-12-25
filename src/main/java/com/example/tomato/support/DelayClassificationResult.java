@@ -14,6 +14,18 @@ public record DelayClassificationResult(
         boolean delayed,
         String summary,
         List<String> evidence,
-        @JsonProperty("evaluated_at") OffsetDateTime evaluatedAt
+        @JsonProperty("evaluated_at") OffsetDateTime evaluatedAt,
+        @JsonProperty("cancellation_reason") String cancellationReason
 ) {
+    public DelayClassificationResult(
+            UUID orderId,
+            OrderStatus orderStatus,
+            DelayReason delayReason,
+            long minutesInCurrentState,
+            boolean delayed,
+            String summary,
+            List<String> evidence,
+            OffsetDateTime evaluatedAt) {
+        this(orderId, orderStatus, delayReason, minutesInCurrentState, delayed, summary, evidence, evaluatedAt, null);
+    }
 }

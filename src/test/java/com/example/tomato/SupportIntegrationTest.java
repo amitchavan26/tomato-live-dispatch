@@ -53,6 +53,7 @@ class SupportIntegrationTest extends AbstractIntegrationTest {
     @Autowired RestaurantRepository restaurantRepository;
     @Autowired RiderRepository riderRepository;
     @Autowired OrderRepository orderRepository;
+    @Autowired OrderStatusHistoryRepository historyRepository;
     @Autowired DispatchOfferRepository dispatchOfferRepository;
     @Autowired RiderLocationService locationService;
     @Autowired StringRedisTemplate redisTemplate;
@@ -121,7 +122,7 @@ class SupportIntegrationTest extends AbstractIntegrationTest {
         assertThat(readyOffline.get("delay_reason").asText()).isEqualTo("RIDER_OFFLINE");
         assertThat(readyOffline.get("eta_minutes").isNull()).isTrue();
 
-        // 6. READY with online rider -> valid ETA
+        // 6. READY with online rider -> valid ETA and factual assignment wording
         String riderToken = jwtService.generateToken(riderUser);
         HttpRequest locReq = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/api/riders/" + rider.getId() + "/location"))
@@ -133,6 +134,8 @@ class SupportIntegrationTest extends AbstractIntegrationTest {
         JsonNode readyOnline = askSuccess(token, order.getId(), "Where is my order?");
         assertThat(readyOnline.get("delay_reason").asText()).isEqualTo("ON_TIME");
         assertThat(readyOnline.get("eta_minutes").asInt()).isPositive();
+        assertThat(readyOnline.get("answer").asText()).contains("assigned for pickup");
+        assertThat(readyOnline.get("answer").asText().toLowerCase()).doesNotContain("heading");
 
         // 7. PICKED_UP with online rider -> valid ETA
         order.setStatus(OrderStatus.PICKED_UP);
@@ -149,12 +152,20 @@ class SupportIntegrationTest extends AbstractIntegrationTest {
         assertThat(delivered.get("delay_reason").asText()).isEqualTo("DELIVERED");
         assertThat(delivered.get("eta_minutes").asInt()).isZero();
 
-        // 9. CANCELLED -> ETA null
+        // 9. CANCELLED without recorded reason -> states reason not recorded; with recorded reason -> includes it
         Order cancelledOrder = createOrder(customer, rest, OrderStatus.CANCELLED, PaymentStatus.PENDING, null, "k2-" + suffix);
-        JsonNode cancelled = askSuccess(token, cancelledOrder.getId(), "Where is my order?");
+        JsonNode cancelled = askSuccess(token, cancelledOrder.getId(), "Why is my order cancelled?");
         assertThat(cancelled.get("status").asText()).isEqualTo("CANCELLED");
         assertThat(cancelled.get("delay_reason").asText()).isEqualTo("CANCELLED");
         assertThat(cancelled.get("eta_minutes").isNull()).isTrue();
+        assertThat(cancelled.get("answer").asText()).contains("A cancellation reason was not recorded");
+
+        historyRepository.save(new OrderStatusHistory(
+                cancelledOrder, OrderStatus.PLACED, OrderStatus.CANCELLED, restUser,
+                "because the restaurant was unable to fulfil the order"));
+        JsonNode cancelledWithReason = askSuccess(token, cancelledOrder.getId(), "Why is my order cancelled?");
+        assertThat(cancelledWithReason.get("answer").asText())
+                .contains("because the restaurant was unable to fulfil the order");
     }
 
     @Test

@@ -28,6 +28,20 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
     @Query("SELECT o FROM Order o WHERE o.id = :id")
     Optional<Order> findByIdForUpdate(@Param("id") UUID id);
 
+    record PickupCoords(Double latitude, Double longitude) {}
+
+    @Query("""
+            SELECT new com.example.tomato.order.OrderRepository$PickupCoords(
+                o.restaurant.latitude, o.restaurant.longitude
+            )
+            FROM Order o
+            WHERE o.id = :id
+              AND o.status = 'READY'
+              AND o.paymentStatus = 'SUCCEEDED'
+              AND o.rider IS NULL
+            """)
+    Optional<PickupCoords> findPickupCoordinatesIfDispatchable(@Param("id") UUID id);
+
     @Query("""
             SELECT o FROM Order o
             JOIN FETCH o.customer

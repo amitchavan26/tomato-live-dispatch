@@ -71,4 +71,18 @@ public class SupportController {
     public ResponseEntity<DelayClassificationResult> getDelayDiagnostics(@PathVariable UUID id) {
         return ResponseEntity.ok(supportService.getDelayClassificationForAdmin(id));
     }
+
+    @GetMapping("/ops/metrics")
+    @Operation(
+            summary = "Inspect AI support and rate-limit metrics (ADMIN only)",
+            description = "Exposes thread-safe counters for AI requests, provider calls, HTTP 429/503/timeouts, fallbacks, and average latency without sensitive data.",
+            responses = {
+                    @ApiResponse(responseCode = "200", description = "Metrics returned"),
+                    @ApiResponse(responseCode = "401", description = "Unauthorized", content = @Content(schema = @Schema(implementation = ErrorResponse.class))),
+                    @ApiResponse(responseCode = "403", description = "Admin access required", content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
+            }
+    )
+    public ResponseEntity<AiSupportMetrics.Snapshot> getAiMetrics() {
+        return ResponseEntity.ok(supportService.getMetricsForAdmin());
+    }
 }

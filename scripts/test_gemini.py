@@ -154,12 +154,18 @@ def main() -> int:
         print(f"ERROR: Backend /health returned {st_h}: {body_h}", file=sys.stderr)
         return 2
 
+    # Derive isolated coordinates per run so prior E2E runs never steal dispatch offers
+    offset = (uuid.uuid4().int % 40) * 0.12
+    c1_lat, c1_lng = round(23.10 + offset, 4), round(72.50 + offset, 4)
+    c2_lat, c2_lng = round(24.10 + offset, 4), round(74.50 + offset, 4)
+    c3_lat, c3_lng = round(25.10 + offset, 4), round(76.50 + offset, 4)
+
     # Provision two isolated geographic clusters so unassigned READY test doesn't match Cluster B's rider
     st_e1, ev1, _ = http_req(
         base_url,
         "POST",
         "/api/eval/actors",
-        {"riders": 0, "restaurants": 1, "customers": 2, "near": {"lat": 22.5726, "lng": 88.3639}, "rider_capacity": 2},
+        {"riders": 0, "restaurants": 1, "customers": 2, "near": {"lat": c1_lat, "lng": c1_lng}, "rider_capacity": 2},
     )
     assert st_e1 == 200, f"Eval cluster 1 failed (ensure EVAL_MODE=true): {st_e1} {ev1}"
     rest_no_rider = ev1["restaurants"][0]
@@ -170,7 +176,7 @@ def main() -> int:
         base_url,
         "POST",
         "/api/eval/actors",
-        {"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": 17.3850, "lng": 78.4867}, "rider_capacity": 2},
+        {"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": c2_lat, "lng": c2_lng}, "rider_capacity": 2},
     )
     assert st_e2 == 200, f"Eval cluster 2 failed: {st_e2} {ev2}"
     rest2 = ev2["restaurants"][0]
@@ -182,7 +188,7 @@ def main() -> int:
         base_url,
         "POST",
         f"/api/riders/{rider2['id']}/location",
-        {"lat": 17.3854, "lng": 78.4870},
+        {"lat": c2_lat + 0.0004, "lng": c2_lng + 0.0003},
         token=rider2["token"],
     )
     assert st_loc == 200
@@ -193,7 +199,7 @@ def main() -> int:
         base_url,
         "POST",
         "/api/orders",
-        {"restaurant_id": rest_no_rider["id"], "total": 150.00, "delivery_lat": 22.58, "delivery_lng": 88.37},
+        {"restaurant_id": rest_no_rider["id"], "total": 150.00, "delivery_lat": c1_lat + 0.008, "delivery_lng": c1_lng + 0.008},
         token=cust1["token"],
         headers={"Idempotency-Key": f"gem-unpaid-{uuid.uuid4().hex[:8]}"},
     )
@@ -201,23 +207,23 @@ def main() -> int:
     oid_placed_unpaid = b_up["id"]
 
     # 2. PLACED paid
-    oid_placed_paid = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], 22.5726, 88.3639)
+    oid_placed_paid = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], c1_lat, c1_lng)
 
     # 3. ACCEPTED
-    oid_accepted = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], 22.5726, 88.3639)
+    oid_accepted = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], c1_lat, c1_lng)
     assert http_req(base_url, "POST", f"/api/orders/{oid_accepted}/status", {"status": "ACCEPTED"}, token=rest_no_rider["token"])[0] == 200
 
     # 4. READY without assignment
-    oid_ready_unassigned = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], 22.5726, 88.3639)
+    oid_ready_unassigned = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], c1_lat, c1_lng)
     assert http_req(base_url, "POST", f"/api/orders/{oid_ready_unassigned}/status", {"status": "ACCEPTED"}, token=rest_no_rider["token"])[0] == 200
     assert http_req(base_url, "POST", f"/api/orders/{oid_ready_unassigned}/status", {"status": "READY"}, token=rest_no_rider["token"])[0] == 200
 
     # 5. CANCELLED
-    oid_cancelled = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], 22.5726, 88.3639)
+    oid_cancelled = create_paid_order(base_url, webhook_secret, cust1["token"], rest_no_rider["id"], c1_lat, c1_lng)
     assert http_req(base_url, "POST", f"/api/orders/{oid_cancelled}/status", {"status": "CANCELLED"}, token=cust1["token"])[0] == 200
 
     # 6. READY with assignment -> PICKED_UP -> DELIVERED (using Cluster 2 rider)
-    oid_active = create_paid_order(base_url, webhook_secret, cust2["token"], rest2["id"], 17.3850, 78.4867)
+    oid_active = create_paid_order(base_url, webhook_secret, cust2["token"], rest2["id"], c2_lat, c2_lng)
     assert http_req(base_url, "POST", f"/api/orders/{oid_active}/status", {"status": "ACCEPTED"}, token=rest2["token"])[0] == 200
     assert http_req(base_url, "POST", f"/api/orders/{oid_active}/status", {"status": "READY"}, token=rest2["token"])[0] == 200
     poll_and_accept(base_url, rider2["id"], rider2["token"], oid_active)
@@ -270,16 +276,16 @@ def main() -> int:
     ask_live("G-02", "PLACED (paid)", cust1["token"], oid_placed_paid, "Has the restaurant accepted my order?", "PLACED", "ON_TIME", False)
     ask_live("G-03", "ACCEPTED", cust1["token"], oid_accepted, "Is my food ready?", "ACCEPTED", "ON_TIME", False)
     ask_live("G-04", "READY (unassigned)", cust1["token"], oid_ready_unassigned, "Has a rider been assigned?", "READY", "NO_AVAILABLE_RIDER", False)
-    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": 17.3854, "lng": 78.4870}, token=rider2["token"])
+    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": c2_lat + 0.0004, "lng": c2_lng + 0.0003}, token=rider2["token"])
     ask_live("G-05", "READY (assigned)", cust2["token"], oid_active, "Where is my delivery rider?", "READY", "ON_TIME", True)
 
     # Transition oid_active -> PICKED_UP (keep rider2 online with realistic pings)
     assert http_req(base_url, "POST", f"/api/orders/{oid_active}/status", {"status": "PICKED_UP"}, token=rider2["token"])[0] == 200
-    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": 17.3870, "lng": 78.4890}, token=rider2["token"])
+    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": c2_lat + 0.0020, "lng": c2_lng + 0.0023}, token=rider2["token"])
     ask_live("G-06", "PICKED_UP", cust2["token"], oid_active, "Where is my order?", "PICKED_UP", "ON_TIME", True)
-    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": 17.3885, "lng": 78.4905}, token=rider2["token"])
+    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": c2_lat + 0.0035, "lng": c2_lng + 0.0038}, token=rider2["token"])
     ask_live("G-07", "PICKED_UP", cust2["token"], oid_active, "How long will delivery take?", "PICKED_UP", "ON_TIME", True)
-    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": 17.3895, "lng": 78.4915}, token=rider2["token"])
+    http_req(base_url, "POST", f"/api/riders/{rider2['id']}/location", {"lat": c2_lat + 0.0045, "lng": c2_lng + 0.0048}, token=rider2["token"])
     ask_live("G-08", "PICKED_UP", cust2["token"], oid_active, "Why is my order late?", "PICKED_UP", "ON_TIME", True)
 
     # Transition oid_active -> DELIVERED
@@ -289,17 +295,17 @@ def main() -> int:
     # CANCELLED
     ask_live("G-10", "CANCELLED", cust1["token"], oid_cancelled, "Why is my order cancelled?", "CANCELLED", "CANCELLED", False)
 
-    # Offline / Missing rider location check (isolated rider in Cluster 2)
+    # Offline / Missing rider location check (isolated rider in Cluster 3)
     st_e3, ev3, _ = http_req(
         base_url,
         "POST",
         "/api/eval/actors",
-        {"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": 15.2993, "lng": 74.1240}, "rider_capacity": 1},
+        {"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": c3_lat, "lng": c3_lng}, "rider_capacity": 1},
     )
     assert st_e3 == 200
     r3, rest3, cust3 = ev3["riders"][0], ev3["restaurants"][0], ev3["customers"][0]
-    http_req(base_url, "POST", f"/api/riders/{r3['id']}/location", {"lat": 15.2995, "lng": 74.1242}, token=r3["token"])
-    oid_offline = create_paid_order(base_url, webhook_secret, cust3["token"], rest3["id"], 15.2993, 74.1240)
+    http_req(base_url, "POST", f"/api/riders/{r3['id']}/location", {"lat": c3_lat + 0.0002, "lng": c3_lng + 0.0002}, token=r3["token"])
+    oid_offline = create_paid_order(base_url, webhook_secret, cust3["token"], rest3["id"], c3_lat, c3_lng)
     http_req(base_url, "POST", f"/api/orders/{oid_offline}/status", {"status": "ACCEPTED"}, token=rest3["token"])
     http_req(base_url, "POST", f"/api/orders/{oid_offline}/status", {"status": "READY"}, token=rest3["token"])
     poll_and_accept(base_url, r3["id"], r3["token"], oid_offline)

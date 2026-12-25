@@ -1,0 +1,18 @@
+# Production Docker Compose override (does not expose PostgreSQL or Redis ports publicly).
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+
+services:
+  postgres:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  app:
+    environment:
+      - SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-prod}
+      - ADMIN_SEED_ENABLED=${ADMIN_SEED_ENABLED:-false}
+      - EVAL_MODE=${EVAL_MODE:-false}
+      - RATE_LIMIT_TRUST_PROXY_HEADERS=${RATE_LIMIT_TRUST_PROXY_HEADERS:-false}
+    restart: unless-stopped

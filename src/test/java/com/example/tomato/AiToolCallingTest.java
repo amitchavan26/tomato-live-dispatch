@@ -10,6 +10,7 @@ import com.example.tomato.rider.Rider;
 import com.example.tomato.rider.RiderLocationService;
 import com.example.tomato.rider.RiderRepository;
 import com.example.tomato.rider.UpdateLocationRequest;
+import com.example.tomato.support.AiRateLimitCoordinator;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +39,10 @@ import java.util.List;
 import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -114,6 +119,7 @@ class AiToolCallingTest extends AbstractIntegrationTest {
     @Autowired PasswordEncoder passwordEncoder;
     @Autowired JwtService jwtService;
     @Autowired ObjectMapper objectMapper;
+    @Autowired AiRateLimitCoordinator rateLimitCoordinator;
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
@@ -122,6 +128,7 @@ class AiToolCallingTest extends AbstractIntegrationTest {
         PLANNED_RESPONSES.clear();
         CAPTURED_REQUESTS.clear();
         CAPTURED_AUTH_HEADER.set(null);
+        rateLimitCoordinator.reset();
         redisTemplate.getConnectionFactory().getConnection().serverCommands().flushDb();
     }
 
@@ -296,18 +303,188 @@ class AiToolCallingTest extends AbstractIntegrationTest {
         assertThat(respTimeout.statusCode()).isEqualTo(200);
         assertThat(objectMapper.readTree(respTimeout.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
 
-        // Provider HTTP 429 quota/rate limit
-        PLANNED_RESPONSES.add(new MockHttpResult(429, "{\"error\":{\"code\":429,\"message\":\"Quota exceeded\"}}", 0));
-        HttpResponse<String> resp429 = ask(f.customerToken(), f.order().getId(), "Where is my order?");
-        assertThat(resp429.statusCode()).isEqualTo(200);
-        assertThat(objectMapper.readTree(resp429.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
-
         // Provider HTTP 401 invalid API key (must not leak API key)
         PLANNED_RESPONSES.add(new MockHttpResult(401, "{\"error\":{\"code\":401,\"message\":\"API key not valid\"}}", 0));
         HttpResponse<String> resp401 = ask(f.customerToken(), f.order().getId(), "Where is my order?");
         assertThat(resp401.statusCode()).isEqualTo(200);
         assertThat(resp401.body()).doesNotContain("test-mock-ai-key");
         assertThat(objectMapper.readTree(resp401.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+
+        // Provider HTTP 429 activates cooldown immediately without retry; subsequent request skips external HTTP
+        CAPTURED_REQUESTS.clear();
+        PLANNED_RESPONSES.add(new MockHttpResult(429, "{\"error\":{\"code\":429,\"message\":\"Quota exceeded\"}}", 0));
+        HttpResponse<String> resp429 = ask(f.customerToken(), f.order().getId(), "Where is my order?");
+        assertThat(resp429.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(resp429.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+        assertThat(CAPTURED_REQUESTS).hasSize(1);
+
+        HttpResponse<String> respCooldown = ask(f.customerToken(), f.order().getId(), "Where is my order?");
+        assertThat(respCooldown.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(respCooldown.body()).get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+        assertThat(CAPTURED_REQUESTS).hasSize(1);
+    }
+
+    @Test
+    void transient503RetriesOnceAndSucceeds() throws Exception {
+        TestOrderFixture f = createPickedUpOrder();
+        PLANNED_RESPONSES.add(new MockHttpResult(503, "{\"error\":\"temporary overload\"}", 0));
+        PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                {
+                  "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                      "role": "assistant",
+                      "content": null,
+                      "tool_calls": [
+                        {"id":"tc_r1","type":"function","function":{"name":"get_order_status","arguments":"{\\"order_id\\":\\"%s\\"}"}}
+                      ]
+                    }
+                  }]
+                }
+                """.formatted(f.order().getId()), 0));
+        PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                {
+                  "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                      "role": "assistant",
+                      "content": "Your order has been picked up and is on the way."
+                    }
+                  }]
+                }
+                """, 0));
+
+        HttpResponse<String> resp = ask(f.customerToken(), f.order().getId(), "Where is my order?");
+        assertThat(resp.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(resp.body()).get("source").asText()).isEqualTo("AI_TOOL_CALLS");
+        assertThat(CAPTURED_REQUESTS).hasSize(3);
+    }
+
+    @Test
+    void rejectsHallucinatedTrafficMovementBeforePickupAndInventedCancelReason() throws Exception {
+        TestOrderFixture f = createPickedUpOrder();
+        Order readyOrder = f.order();
+        readyOrder.setStatus(OrderStatus.READY);
+        orderRepository.save(readyOrder);
+
+        // 1. READY order claiming pickup or traffic or heading to restaurant -> fallback
+        for (String badAnswer : List.of(
+                "The rider is delayed due to heavy traffic.",
+                "Your rider has already picked up your order.",
+                "Your rider is heading to the restaurant right now."
+        )) {
+            PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                    {
+                      "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                          "role": "assistant",
+                          "content": null,
+                          "tool_calls": [
+                            {"id":"tc_bad","type":"function","function":{"name":"get_order_status","arguments":"{\\"order_id\\":\\"%s\\"}"}}
+                          ]
+                        }
+                      }]
+                    }
+                    """.formatted(readyOrder.getId()), 0));
+            PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                    {
+                      "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "%s"}
+                      }]
+                    }
+                    """.formatted(badAnswer), 0));
+
+            HttpResponse<String> resp = ask(f.customerToken(), readyOrder.getId(), "Where is my order?");
+            assertThat(resp.statusCode()).isEqualTo(200);
+            JsonNode json = objectMapper.readTree(resp.body());
+            assertThat(json.get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+            assertThat(json.get("answer").asText()).contains("assigned for pickup");
+        }
+
+        // 2. CANCELLED without recorded reason inventing a reason -> fallback says not recorded
+        readyOrder.setStatus(OrderStatus.CANCELLED);
+        orderRepository.save(readyOrder);
+        PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                {
+                  "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                      "role": "assistant",
+                      "content": null,
+                      "tool_calls": [
+                        {"id":"tc_c1","type":"function","function":{"name":"get_order_status","arguments":"{\\"order_id\\":\\"%s\\"}"}}
+                      ]
+                    }
+                  }]
+                }
+                """.formatted(readyOrder.getId()), 0));
+        PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                {
+                  "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Your order was cancelled because the kitchen caught fire."}
+                  }]
+                }
+                """, 0));
+
+        HttpResponse<String> cancelResp = ask(f.customerToken(), readyOrder.getId(), "Why is my order cancelled?");
+        assertThat(cancelResp.statusCode()).isEqualTo(200);
+        JsonNode cancelJson = objectMapper.readTree(cancelResp.body());
+        assertThat(cancelJson.get("source").asText()).isEqualTo("FACTUAL_FALLBACK");
+        assertThat(cancelJson.get("answer").asText()).contains("A cancellation reason was not recorded");
+    }
+
+    @Test
+    void concurrentSupportRequestsRespectConcurrencyLimitAndAdminMetrics() throws Exception {
+        TestOrderFixture f = createPickedUpOrder();
+        // Queue slow 200 responses (>250ms acquire timeout) for the 2 allowed concurrent slots
+        for (int i = 0; i < 4; i++) {
+            PLANNED_RESPONSES.add(new MockHttpResult(200, """
+                    {
+                      "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Checking your order."}
+                      }]
+                    }
+                    """, 500));
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<HttpResponse<String>>> futures = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            futures.add(pool.submit(() -> {
+                start.await();
+                return ask(f.customerToken(), f.order().getId(), "Where is my order?");
+            }));
+        }
+        start.countDown();
+
+        int fallbacks = 0;
+        for (Future<HttpResponse<String>> fut : futures) {
+            HttpResponse<String> r = fut.get();
+            assertThat(r.statusCode()).isEqualTo(200);
+            if ("FACTUAL_FALLBACK".equals(objectMapper.readTree(r.body()).get("source").asText())) {
+                fallbacks++;
+            }
+        }
+        pool.shutdownNow();
+        assertThat(fallbacks).isGreaterThanOrEqualTo(2);
+
+        User admin = userRepository.save(new User(
+                "aimet-" + UUID.randomUUID().toString().substring(0, 8) + "@test.com",
+                passwordEncoder.encode("Pass123!"),
+                UserRole.ADMIN));
+        HttpRequest metricsReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/api/support/ops/metrics"))
+                .header("Authorization", "Bearer " + jwtService.generateToken(admin))
+                .GET()
+                .build();
+        HttpResponse<String> metricsResp = http.send(metricsReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(metricsResp.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(metricsResp.body()).get("ai_requests").asLong()).isGreaterThanOrEqualTo(4L);
     }
 
     @Test

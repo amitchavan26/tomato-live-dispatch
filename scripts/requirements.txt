@@ -1,0 +1,2 @@
+# scripts/simulator.py and scripts/e2e_test.py use Python 3.11+ standard library only.
+# No third-party PyPI packages are required.

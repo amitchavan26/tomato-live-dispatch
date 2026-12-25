@@ -111,6 +111,19 @@ public class GlobalExceptionHandler {
         log.debug("Async SSE client disconnected: {}", ex.getMessage());
     }
 
+    @ExceptionHandler(com.example.tomato.ratelimit.RateLimitExceededException.class)
+    public ResponseEntity<ErrorResponse> handleRateLimitExceeded(
+            com.example.tomato.ratelimit.RateLimitExceededException ex) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header("Retry-After", String.valueOf(ex.getRetryAfterSeconds()))
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(ErrorResponse.of(
+                        "RATE_LIMIT_EXCEEDED",
+                        ex.getMessage(),
+                        Map.of("retry_after_seconds", ex.getRetryAfterSeconds())
+                ));
+    }
+
     @ExceptionHandler(ServiceUnavailableException.class)
     public ResponseEntity<ErrorResponse> handleServiceUnavailable(ServiceUnavailableException ex) {
         log.error("Service unavailable: {}", ex.getMessage());
