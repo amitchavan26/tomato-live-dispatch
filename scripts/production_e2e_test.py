@@ -68,6 +68,9 @@ class ProductionE2ERunner:
         self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
         self.scheme = parsed.scheme
         self.webhook_secret = webhook_secret
+        self.admin_email = os.environ.get("QA_ADMIN_EMAIL", "").strip()
+        self.admin_password = os.environ.get("QA_ADMIN_PASSWORD", "")
+        self.admin_token: str | None = None
         self.skip_slow = skip_slow
         self.run_tag = uuid.uuid4().hex[:8]
         self.payment_webhook_ok = True
@@ -91,8 +94,9 @@ class ProductionE2ERunner:
         if not text:
             return ""
         s = str(text)
-        if self.webhook_secret and len(self.webhook_secret) >= 4:
-            s = s.replace(self.webhook_secret, "***REDACTED***")
+        for sec in (self.webhook_secret, self.admin_password):
+            if sec and len(sec) >= 4:
+                s = s.replace(sec, "***REDACTED***")
         s = re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "***JWT_REDACTED***", s)
         s = re.sub(r"v1=[0-9a-fA-F]{32,}", "v1=***SIG_REDACTED***", s)
         s = re.sub(r'"token"\s*:\s*"[^"]+"', '"token":"***JWT_REDACTED***"', s)
@@ -343,13 +347,13 @@ class ProductionE2ERunner:
         def check_root_redirect():
             try:
                 r = opener.open(f"{self.base_url}/", timeout=10)
-                return False, r.status, "Expected redirect to /docs", ""
+                return False, r.status, "Expected redirect to /ui/", ""
             except urllib.error.HTTPError as e:
                 loc = e.headers.get("Location", "")
-                ok = e.code in (301, 302, 307, 308) and "/docs" in loc
+                ok = e.code in (301, 302, 307, 308) and "/ui/" in loc
                 return ok, e.code, f"Location={loc}", loc
 
-        self.record("P0-03", "PRE", "Root URL redirects to /docs", "Redirect to /docs", check_root_redirect)
+        self.record("P0-03", "PRE", "Root URL redirects to /ui/", "Redirect to /ui/", check_root_redirect)
 
         def check_health():
             lats = []
@@ -422,11 +426,23 @@ class ProductionE2ERunner:
                 return ok, a["me_status"], f"reg={a['reg_status']}, login={a['login_status']}, me={a['me']}", f"role={a['role']}, profile_id={a['profile_id']}"
             self.record(tid, "M1", f"{lbl} register, login, /api/auth/me & profile ID", "201/200/200 with valid profile ID", _chk)
 
-        self.blocked(
-            "M1-08", "M1", "Admin login via /api/auth/login",
-            "200 ADMIN token",
-            "ADMIN_SEED_ENABLED=false in production .env.azure; no admin credentials available.",
-        )
+        if self.admin_email and self.admin_password:
+            def check_admin():
+                st_l, b_l, _, _ = self.request("POST", "/api/auth/login", {"email": self.admin_email, "password": self.admin_password})
+                tok = b_l.get("token") if isinstance(b_l, dict) else None
+                st_m, b_m, _, _ = self.request("GET", "/api/auth/me", token=tok) if tok else (0, {}, "", {})
+                st_op, b_op, _, _ = self.request("GET", "/api/support/ops/metrics", token=tok) if tok else (0, {}, "", {})
+                if tok and st_l == 200 and st_m == 200 and b_m.get("role") == "ADMIN" and st_op == 200:
+                    self.admin_token = tok
+                    return True, st_l, f"role={b_m.get('role')}, ops_metrics=200", ""
+                return False, st_l, f"login={st_l}, me={st_m}, ops={st_op}", ""
+            self.record("M1-08", "M1", "Admin login via /api/auth/login & /api/support/ops/metrics", "200 ADMIN token & ops metrics", check_admin)
+        else:
+            self.blocked(
+                "M1-08", "M1", "Admin login via /api/auth/login",
+                "200 ADMIN token",
+                "QA_ADMIN_EMAIL / QA_ADMIN_PASSWORD not provided; ADMIN_SEED_ENABLED=false in production.",
+            )
 
         # Duplicate registration
         self.record(
@@ -880,21 +896,17 @@ class ProductionE2ERunner:
         sse_stop = threading.Event()
 
         def sse_reader():
-            conn = http.client.HTTPSConnection(self.host, self.port, timeout=45)
+            conn = http.client.HTTPSConnection(self.host, self.port, timeout=25)
             conn.request("GET", f"/api/orders/{oid}/track", headers={"Authorization": f"Bearer {che_cust['token']}", "Accept": "text/event-stream"})
             resp = conn.getresponse()
             sse_headers["status"] = str(resp.status)
             sse_headers["content-type"] = resp.getheader("Content-Type", "")
-            if getattr(resp.fp, "raw", None) and getattr(resp.fp.raw, "_sock", None):
-                resp.fp.raw._sock.settimeout(1.0)
             cur_evt = "message"
             cur_data = []
             while not sse_stop.is_set():
                 try:
                     line_b = resp.fp.readline()
-                except (TimeoutError, socket.timeout):
-                    continue
-                except OSError:
+                except Exception:
                     break
                 if not line_b:
                     break
@@ -907,6 +919,8 @@ class ProductionE2ERunner:
                         except Exception:
                             parsed_d = raw_d
                         sse_events.append({"event": cur_evt, "data": parsed_d, "recv_ts": time.perf_counter()})
+                        if cur_evt == "delivered":
+                            break
                         cur_evt = "message"
                         cur_data = []
                 elif line.startswith("event:"):
@@ -1018,15 +1032,11 @@ class ProductionE2ERunner:
                 conn = http.client.HTTPSConnection(self.host, self.port, timeout=15)
                 conn.request("GET", f"/api/orders/{oc_id}/track", headers={"Authorization": f"Bearer {che_cust['token']}", "Accept": "text/event-stream"})
                 resp = conn.getresponse()
-                if getattr(resp.fp, "raw", None) and getattr(resp.fp.raw, "_sock", None):
-                    resp.fp.raw._sock.settimeout(1.0)
                 ce = "message"
                 while not canc_stop.is_set():
                     try:
                         lb = resp.fp.readline()
-                    except (TimeoutError, socket.timeout):
-                        continue
-                    except OSError:
+                    except Exception:
                         break
                     if not lb:
                         break
@@ -1035,6 +1045,8 @@ class ProductionE2ERunner:
                         ce = ln[6:].strip()
                     elif ln == "" and ce != "message":
                         canc_events.append(ce)
+                        if ce == "cancelled":
+                            break
                         ce = "message"
                 conn.close()
             tc = threading.Thread(target=canc_reader, daemon=True)

@@ -583,6 +583,7 @@ def main() -> int:
 
     sched_thread = threading.Thread(target=rider_scheduler_loop, daemon=True)
     sched_thread.start()
+    mon_thread = None
     if not remote_only:
         mon_thread = threading.Thread(target=transient_db_monitor, daemon=True)
         mon_thread.start()
@@ -691,7 +692,8 @@ def main() -> int:
 
     stop_event.set()
     sched_thread.join(timeout=3.0)
-    mon_thread.join(timeout=3.0)
+    if mon_thread is not None:
+        mon_thread.join(timeout=3.0)
     rider_pool.shutdown(wait=True)
 
     # 6. Authoritative read-only PostgreSQL + Redis metrics & consistency audit
