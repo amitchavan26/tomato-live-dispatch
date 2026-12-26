@@ -638,4 +638,23 @@ class AiToolCallingTest extends AbstractIntegrationTest {
                 "bad model", null, 400, null, false, false)))
                 .isEqualTo(com.example.tomato.support.AiFallbackReason.MODEL_ERROR);
     }
+
+    @Test
+    void pickedUpStatusAndLocationTools_includeEtaAndRejectInvalidArgs(
+            @Autowired com.example.tomato.support.SupportToolExecutor toolExecutor) {
+        TestOrderFixture fix = createPickedUpOrder();
+        UUID orderId = fix.order().getId();
+
+        var statusOut = toolExecutor.execute(orderId, "get_order_status", "{\"order_id\":\"" + orderId + "\"}");
+        assertThat(statusOut.executed()).isTrue();
+        assertThat(statusOut.jsonResult()).contains("\"eta_available\":true").contains("\"eta_minutes\":");
+
+        var locOut = toolExecutor.execute(orderId, "get_rider_location", "{\"order_id\":\"" + orderId + "\"}");
+        assertThat(locOut.executed()).isTrue();
+        assertThat(locOut.jsonResult()).contains("\"status\":\"PICKED_UP\"").contains("\"eta_available\":true");
+
+        var badArgs = toolExecutor.execute(orderId, "get_order_status", "{\"order_id\":\"not-a-uuid\"}");
+        assertThat(badArgs.executed()).isFalse();
+        assertThat(badArgs.jsonResult()).contains("Invalid order_id UUID");
+    }
 }

@@ -235,8 +235,8 @@ public class SupportService {
     private AiRunResult executeToolCallingLoop(UUID orderId, String question, Instant deadline) {
         List<LlmClient.LlmMessage> messages = new ArrayList<>();
         messages.add(LlmClient.LlmMessage.system(
-                "You are Tomato Live customer support. Always call the read-only tools before answering order questions. "
-                        + "Only state facts directly returned by the tools. "
+                "You are Tomato Live customer support. Always call the read-only tools before answering order questions, and do not call the same tool twice. "
+                        + "Only state facts directly returned by the tools (including status, eta_minutes, and online). "
                         + "When an order is READY with an assigned rider, state that the order is ready and a rider has been assigned for pickup; "
                         + "do not claim the rider is heading or moving unless timestamped movement proves it. "
                         + "If a rider is offline, state clearly that their current location is unavailable. "
@@ -249,6 +249,7 @@ public class SupportService {
 
         List<LlmClient.LlmToolDefinition> tools = toolExecutor.getToolDefinitions();
         Set<String> toolsUsed = new LinkedHashSet<>();
+        java.util.Map<String, SupportToolExecutor.ToolExecutionOutcome> toolCache = new java.util.HashMap<>();
         int totalToolCalls = 0;
 
         for (int iteration = 0; iteration < maxToolIterations; iteration++) {
@@ -267,8 +268,9 @@ public class SupportService {
                     response.content(), response.toolCalls(), response.extraContent()));
             for (LlmClient.LlmToolCall call : response.toolCalls()) {
                 totalToolCalls++;
-                SupportToolExecutor.ToolExecutionOutcome outcome =
-                        toolExecutor.execute(orderId, call.name(), call.argumentsJson());
+                String cacheKey = call.name() + "::" + (call.argumentsJson() != null ? call.argumentsJson().trim() : "");
+                SupportToolExecutor.ToolExecutionOutcome outcome = toolCache.computeIfAbsent(
+                        cacheKey, k -> toolExecutor.execute(orderId, call.name(), call.argumentsJson()));
                 if (outcome.executed()) {
                     toolsUsed.add(outcome.toolName());
                 }

@@ -177,6 +177,7 @@ public class SupportToolExecutor {
         result.put("payment_status", order.getPaymentStatus().name());
         result.put("rider_assigned", order.getRider() != null);
         result.put("rider_id", order.getRider() != null ? order.getRider().getId().toString() : null);
+        appendEtaFacts(result, order);
         if (order.getStatus() == com.example.tomato.order.OrderStatus.CANCELLED) {
             result.put("cancellation_reason",
                     DelayClassificationService.findLatestCustomerVisibleCancelReason(history).orElse(null));
@@ -190,6 +191,8 @@ public class SupportToolExecutor {
     private Map<String, Object> buildRiderLocationResult(Order order) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("order_id", order.getId().toString());
+        result.put("status", order.getStatus().name());
+        appendEtaFacts(result, order);
         if (order.getRider() == null) {
             result.put("rider_assigned", false);
             result.put("available", false);
@@ -220,6 +223,15 @@ public class SupportToolExecutor {
             result.put("online", false);
             result.put("reason", "Location service is temporarily unavailable");
             return result;
+        }
+    }
+
+    private void appendEtaFacts(Map<String, Object> result, Order order) {
+        EtaEstimate eta = etaService.calculateEta(order);
+        result.put("eta_available", eta.available());
+        result.put("eta_minutes", eta.etaMinutes());
+        if (eta.reason() != null) {
+            result.put("eta_reason", eta.reason());
         }
     }
 
