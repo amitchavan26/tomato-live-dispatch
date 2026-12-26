@@ -1,6 +1,10 @@
 .env
+.env.azure
+.env.*.local
 target/
 *.log
+*.pem
+*.tar
+*.key
 .idea/
-
 reports/

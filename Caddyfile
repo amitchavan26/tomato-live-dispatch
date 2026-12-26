@@ -1,0 +1,22 @@
+{$APP_DOMAIN} {
+	# Redirect root URL to Swagger UI
+	@root path /
+	redir @root /docs 302
+
+	# SSE streaming endpoint: disable response buffering and keep long-lived connections open
+	@sse path /api/orders/*/track
+	handle @sse {
+		reverse_proxy app:8080 {
+			flush_interval -1
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# All other API and Swagger requests (Caddy automatically sets X-Forwarded-For/Proto/Host and strips untrusted incoming ones)
+	handle {
+		reverse_proxy app:8080
+	}
+}
