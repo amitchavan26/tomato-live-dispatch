@@ -349,4 +349,75 @@ class TrackingIntegrationTest extends AbstractIntegrationTest {
                     .noneMatch(e -> e.contains("\"ACCEPTED\""));
         }
     }
+
+    @Test
+    void sseContentNegotiationAndAuthMatrix() throws Exception {
+        User owner = newUser(UserRole.CUSTOMER);
+        User other = newUser(UserRole.CUSTOMER);
+        Restaurant rest = newRestaurant(18.5204, 73.8567);
+        Order order = newOrder(owner, rest, OrderStatus.PLACED, PaymentStatus.PENDING);
+        String ownerToken = jwtService.generateToken(owner);
+        String otherToken = jwtService.generateToken(other);
+
+        // 1. Accept: application/json -> 406 (no 500)
+        HttpResponse<String> jsonAccept = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(url("/api/orders/" + order.getId() + "/track")))
+                        .header("Authorization", "Bearer " + otherToken)
+                        .header("Accept", "application/json")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(jsonAccept.statusCode()).isEqualTo(406);
+        assertThat(jsonAccept.body()).contains("\"NOT_ACCEPTABLE\"");
+
+        // 2. Missing JWT -> 401
+        HttpResponse<String> noAuth = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(url("/api/orders/" + order.getId() + "/track")))
+                        .header("Accept", "text/event-stream")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(noAuth.statusCode()).isEqualTo(401);
+
+        // 3. Other customer with Accept: text/event-stream -> 403
+        HttpResponse<String> otherSse = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(url("/api/orders/" + order.getId() + "/track")))
+                        .header("Authorization", "Bearer " + otherToken)
+                        .header("Accept", "text/event-stream")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(otherSse.statusCode()).isEqualTo(403);
+        assertThat(otherSse.body()).contains("\"FORBIDDEN\"");
+
+        // 4. Other customer with Accept: */* -> 403
+        HttpResponse<String> otherWildcard = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(url("/api/orders/" + order.getId() + "/track")))
+                        .header("Authorization", "Bearer " + otherToken)
+                        .header("Accept", "*/*")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(otherWildcard.statusCode()).isEqualTo(403);
+
+        // 5. Unknown order with Accept: text/event-stream -> 404
+        HttpResponse<String> missingOrder = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(url("/api/orders/" + UUID.randomUUID() + "/track")))
+                        .header("Authorization", "Bearer " + ownerToken)
+                        .header("Accept", "text/event-stream")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(missingOrder.statusCode()).isEqualTo(404);
+
+        // 6 & 7. Valid owner with text/event-stream and */* opens SSE stream & disconnects cleanly
+        try (SseCapture cap = openSse(order.getId(), ownerToken)) {
+            awaitCondition(() -> cap.events().stream().anyMatch(e -> e.contains("event:snapshot")),
+                    Duration.ofSeconds(3), "Owner SSE snapshot");
+        }
+        awaitCondition(() -> {
+            trackingService.sendHeartbeats();
+            return trackingService.activeSubscriberCount(order.getId()) == 0;
+        }, Duration.ofSeconds(3), "Clean disconnect cleanup");
+    }
 }

@@ -307,4 +307,17 @@ class PaymentWebhookIntegrationTest extends AbstractIntegrationTest {
         assertThat(orderRepository.findById(order.getId()).orElseThrow().getPaymentStatus())
                 .isEqualTo(PaymentStatus.PENDING);
     }
+
+    @Test
+    void deterministicInteroperabilitySignatureFixture_matchesPythonHmacSha256() {
+        String rawJson = "{\"id\":\"evt_interop_001\",\"type\":\"payment.succeeded\","
+                + "\"data\":{\"order_id\":\"11111111-1111-1111-1111-111111111111\",\"amount\":250}}";
+        byte[] rawBytes = rawJson.getBytes(StandardCharsets.UTF_8);
+        java.time.Clock fixedClock = java.time.Clock.fixed(
+                Instant.ofEpochSecond(1766700000L), java.time.ZoneOffset.UTC);
+        WebhookSignatureVerifier verifier = new WebhookSignatureVerifier("whsec_aiopen_r2_test", 300L, fixedClock);
+        String header = "t=1766700000,v1=fa630868637cc15668cce41ce8d453976b29cf210fc200a7c20e6f53ed364512";
+
+        verifier.verify(header, rawBytes);
+    }
 }

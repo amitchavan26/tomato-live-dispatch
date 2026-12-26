@@ -612,4 +612,30 @@ class AiToolCallingTest extends AbstractIntegrationTest {
 
     private record TestOrderFixture(User customer, String customerToken, Order order) {}
     private record MockHttpResult(int status, String body, long delayMs) {}
+
+    @Test
+    void fallbackDiagnostics_classifyProviderAndLocalReasonsSafely() throws Exception {
+        var classify = com.example.tomato.support.SupportService.class.getDeclaredMethod(
+                "classifyProviderFailure", com.example.tomato.support.AiProviderException.class);
+        classify.setAccessible(true);
+
+        assertThat(classify.invoke(null, new com.example.tomato.support.AiProviderException(
+                "auth", null, 401, null, false, false)))
+                .isEqualTo(com.example.tomato.support.AiFallbackReason.PROVIDER_AUTH_ERROR);
+        assertThat(classify.invoke(null, new com.example.tomato.support.AiProviderException(
+                "rate", null, 429, 30L, false, false)))
+                .isEqualTo(com.example.tomato.support.AiFallbackReason.PROVIDER_RATE_LIMIT);
+        assertThat(classify.invoke(null, new com.example.tomato.support.AiProviderException(
+                "timeout", null, 0, null, false, true)))
+                .isEqualTo(com.example.tomato.support.AiFallbackReason.PROVIDER_TIMEOUT);
+        assertThat(classify.invoke(null, new com.example.tomato.support.AiProviderException(
+                "unavail", null, 503, null, true, false)))
+                .isEqualTo(com.example.tomato.support.AiFallbackReason.PROVIDER_UNAVAILABLE);
+        assertThat(classify.invoke(null, new com.example.tomato.support.AiProviderException(
+                "AI provider is in rate-limit cooldown")))
+                .isEqualTo(com.example.tomato.support.AiFallbackReason.LOCAL_RATE_LIMIT);
+        assertThat(classify.invoke(null, new com.example.tomato.support.AiProviderException(
+                "bad model", null, 400, null, false, false)))
+                .isEqualTo(com.example.tomato.support.AiFallbackReason.MODEL_ERROR);
+    }
 }

@@ -7,6 +7,14 @@ public interface LlmClient {
 
     boolean isConfigured();
 
+    default boolean isEnabled() {
+        return true;
+    }
+
+    default boolean hasApiKey() {
+        return true;
+    }
+
     LlmResponse chat(LlmRequest request);
 
     record LlmRequest(

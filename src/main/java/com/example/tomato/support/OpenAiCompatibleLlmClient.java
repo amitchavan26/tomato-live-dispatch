@@ -76,6 +76,16 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
     }
 
     @Override
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    @Override
+    public boolean hasApiKey() {
+        return !apiKey.isEmpty();
+    }
+
+    @Override
     public LlmResponse chat(LlmRequest request) {
         if (!isConfigured()) {
             throw new AiProviderException("AI provider is disabled or not configured");

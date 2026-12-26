@@ -105,12 +105,16 @@ public class SupportService {
         metrics.recordRequest();
 
         if (!llmClient.isConfigured()) {
-            return finishFallback(orderId, question, initialFacts, List.of(), startNanos);
+            AiFallbackReason reason = !llmClient.isEnabled()
+                    ? AiFallbackReason.AI_DISABLED
+                    : AiFallbackReason.MISSING_API_KEY;
+            return finishFallback(orderId, question, initialFacts, List.of(), reason, startNanos);
         }
 
         if (!rateLimitCoordinator.tryAcquireSupportSlot()) {
             log.info("AI concurrency limit reached for order {}; serving factual fallback", orderId);
-            return finishFallback(orderId, question, initialFacts, List.of(), startNanos);
+            return finishFallback(orderId, question, initialFacts, List.of(),
+                    AiFallbackReason.LOCAL_CONCURRENCY_LIMIT, startNanos);
         }
 
         try {
@@ -136,12 +140,18 @@ public class SupportService {
                 );
             }
 
-            log.info("Replacing ungrounded or incomplete AI support response for order {} with factual fallback", orderId);
-            return finishFallback(orderId, question, latestFacts, aiResult.toolsUsed(), startNanos);
+            AiFallbackReason reason = !aiResult.succeeded()
+                    ? AiFallbackReason.TOOL_VALIDATION_FAILED
+                    : AiFallbackReason.GROUNDING_REJECTED;
+            log.info("Replacing ungrounded or incomplete AI support response for order {} with factual fallback ({})",
+                    orderId, reason);
+            return finishFallback(orderId, question, latestFacts, aiResult.toolsUsed(), reason, startNanos);
         } catch (AiProviderException ex) {
-            log.warn("Falling back to deterministic support response for order {}: {}", orderId, ex.getMessage());
+            AiFallbackReason reason = classifyProviderFailure(ex);
+            log.warn("Falling back to deterministic support response for order {} ({}): {}",
+                    orderId, reason, ex.getMessage());
             AuthoritativeOrderFacts latestFacts = loadAuthorizedOrderFacts(orderId);
-            return finishFallback(orderId, question, latestFacts, List.of(), startNanos);
+            return finishFallback(orderId, question, latestFacts, List.of(), reason, startNanos);
         } finally {
             rateLimitCoordinator.releaseSupportSlot();
         }
@@ -170,12 +180,34 @@ public class SupportService {
             String question,
             AuthoritativeOrderFacts facts,
             List<String> toolsUsed,
+            AiFallbackReason reason,
             long startNanos) {
         long latencyMs = elapsedMs(startNanos);
         metrics.recordFallback(latencyMs);
-        log.info("AI support outcome: order_id={} status={} source=FACTUAL_FALLBACK latency_ms={}",
-                orderId, facts.status(), latencyMs);
+        log.info("AI support outcome: order_id={} status={} source=FACTUAL_FALLBACK fallback_reason={} latency_ms={}",
+                orderId, facts.status(), reason, latencyMs);
         return buildFallbackResponse(orderId, question, facts, toolsUsed);
+    }
+
+    static AiFallbackReason classifyProviderFailure(AiProviderException ex) {
+        String msg = ex.getMessage() != null ? ex.getMessage().toLowerCase(Locale.ROOT) : "";
+        if (msg.contains("cooldown") || msg.contains("per-minute budget")) {
+            return AiFallbackReason.LOCAL_RATE_LIMIT;
+        }
+        if (ex.isTimeout() || msg.contains("time budget exceeded")) {
+            return AiFallbackReason.PROVIDER_TIMEOUT;
+        }
+        int status = ex.getStatusCode();
+        if (status == 429) {
+            return AiFallbackReason.PROVIDER_RATE_LIMIT;
+        }
+        if (status == 401 || status == 403) {
+            return AiFallbackReason.PROVIDER_AUTH_ERROR;
+        }
+        if (status >= 500 || ex.isRetryable()) {
+            return AiFallbackReason.PROVIDER_UNAVAILABLE;
+        }
+        return AiFallbackReason.MODEL_ERROR;
     }
 
     private static long elapsedMs(long startNanos) {
