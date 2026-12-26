@@ -1,7 +1,20 @@
 # Tomato Live — Architecture & Design Decisions
 
 ## System Overview
-Tomato Live is a single-deployable Spring Boot 4.1.3 (Java 21) backend backed by PostgreSQL 15 (Flyway-managed `tomato` schema, V1–V3) and Redis 7.
+Tomato Live is a single-deployable Spring Boot 4.1.3 (Java 21) backend backed by PostgreSQL 15 (Flyway-managed `tomato` schema, V1–V3) and Redis 7, fronted in production by Caddy 2 (automatic Let's Encrypt HTTPS and unbuffered SSE proxying).
+
+```mermaid
+flowchart LR
+    Client["Client / Evaluator (HTTPS)"] --> Caddy["Caddy 2 Reverse Proxy (80/443)"]
+    Caddy --> App["Spring Boot 4.1.3 App (8080)"]
+    App --> PG["Azure PostgreSQL 15 (TLS 1.3 verify-full)"]
+    App --> Redis["Redis 7 Alpine (GEO, Streams, Rate Limit Lua)"]
+    App --> LLM["OpenRouter / OpenAI-Compatible LLM API"]
+```
+
+## Database Relationships & State Machine
+- **Core Tables (`tomato` schema)**: `users` (1:1 optional `restaurants` / `riders`), `orders` (FK `customer_id`, `restaurant_id`, nullable `rider_id`, `(customer_id, idempotency_key)` unique), `dispatch_offers` (FK `order_id`, `rider_id`, partial unique index on `order_id` where `status='PENDING'` and `status='ACCEPTED'`), `payment_events` (unique `event_id`, FK `order_id`), and `order_status_history` (audit trail).
+- **Order State Machine**: `PLACED` -> `ACCEPTED` (requires `payment_status=SUCCEEDED`) -> `READY` (triggers `OrderReadyEvent` `AFTER_COMMIT`) -> `PICKED_UP` (assigned rider only) -> `DELIVERED` (terminal, releases rider `active_orders` once), plus `CANCELLED` (terminal, releases capacity if assigned and invalidates pending offers).
 
 ## Implemented vs. Planned Modules
 

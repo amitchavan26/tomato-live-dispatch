@@ -885,10 +885,17 @@ class ProductionE2ERunner:
             resp = conn.getresponse()
             sse_headers["status"] = str(resp.status)
             sse_headers["content-type"] = resp.getheader("Content-Type", "")
+            if getattr(resp.fp, "raw", None) and getattr(resp.fp.raw, "_sock", None):
+                resp.fp.raw._sock.settimeout(1.0)
             cur_evt = "message"
             cur_data = []
             while not sse_stop.is_set():
-                line_b = resp.fp.readline()
+                try:
+                    line_b = resp.fp.readline()
+                except (TimeoutError, socket.timeout):
+                    continue
+                except OSError:
+                    break
                 if not line_b:
                     break
                 line = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -935,41 +942,45 @@ class ProductionE2ERunner:
         self.request("POST", f"/api/riders/{che_rider['profile_id']}/location", {"lat": 13.0935, "lng": 80.2835}, token=che_rider["token"])
         time.sleep(0.8)
 
-        # Gemini Live AI checks (paced to respect 10 RPM) while order is PICKED_UP
+        # Provider-independent Live AI checks (paced to preserve free OpenRouter quota) while order is PICKED_UP
         def ask_ai(qid: str, target_oid: str, question: str, token: str) -> tuple[int, Any]:
             time.sleep(6.2)
             st, b, _, _ = self.request("POST", "/api/support/ask", {"order_id": target_oid, "question": question}, token=token, timeout=30.0)
             if isinstance(b, dict):
-                self.metrics["ai_calls"].append({"id": qid, "status": st, "source": b.get("source"), "tools_used": b.get("tools_used"), "order_status": b.get("status"), "eta_minutes": b.get("eta_minutes")})
+                self.metrics["ai_calls"].append({"id": qid, "question": question, "status": st, "source": b.get("source"), "tools_used": b.get("tools_used"), "status_field": b.get("status"), "eta_minutes": b.get("eta_minutes")})
             return st, b
 
         if not self.payment_webhook_ok:
-            self.blocked("M7-01", "M7", "Live Gemini AI answers 'Where is my order?' on PICKED_UP order", "200 AI_TOOL_CALLS", "Blocked by failed payment webhook (M6-08)")
-            self.blocked("M7-02", "M7", "Live Gemini AI answers ETA question grounded in Haversine ETA", "200 with numeric eta_minutes", "Blocked by failed payment webhook (M6-08)")
+            self.blocked("M7-01", "M7", "Live AI support answers 'Where is my order?' on PICKED_UP order", "200 AI_TOOL_CALLS", "Blocked by failed payment webhook (M6-08)")
+            self.blocked("M7-02", "M7", "Live AI support answers 'Where is my rider?' grounded in live location/ETA", "200 AI_TOOL_CALLS with numeric eta_minutes", "Blocked by failed payment webhook (M6-08)")
             self.blocked("M5-04", "M5", "SSE emits status_changed, rider_assigned, location_updated, and delivered", "All lifecycle SSE events received", "Blocked by failed payment webhook (M6-08)")
-            self.blocked("M7-03", "M7", "AI support on DELIVERED order reports DELIVERED & eta_minutes=0", "200 DELIVERED eta=0", "Blocked by failed payment webhook (M6-08)")
+            self.blocked("M7-03", "M7", "AI support answers 'Has my order been delivered?' on DELIVERED order", "200 DELIVERED eta=0", "Blocked by failed payment webhook (M6-08)")
             sse_stop.set()
             t_sse.join(timeout=3.0)
         else:
             st_ai1, b_ai1 = ask_ai("AI-1", oid, "Where is my order?", che_cust["token"])
-            self.record("M7-01", "M7", "Live Gemini AI answers 'Where is my order?' on PICKED_UP order", "200 AI_TOOL_CALLS with tools & ETA", lambda: (
+            self.record("M7-01", "M7", "Live AI support answers 'Where is my order?' on PICKED_UP order", "200 AI_TOOL_CALLS with tools & PICKED_UP status", lambda: (
                 st_ai1 == 200 and isinstance(b_ai1, dict) and b_ai1.get("status") == "PICKED_UP" and b_ai1.get("source") == "AI_TOOL_CALLS",
                 st_ai1,
                 f"source={b_ai1.get('source')}, tools={b_ai1.get('tools_used')}, eta={b_ai1.get('eta_minutes')}, answer={str(b_ai1.get('answer',''))[:160]}",
                 "",
             ))
 
-            st_ai2, b_ai2 = ask_ai("AI-2", oid, "How many minutes until delivery?", che_cust["token"])
-            self.record("M7-02", "M7", "Live Gemini AI answers ETA question grounded in Haversine ETA", "200 with numeric eta_minutes", lambda: (
+            st_ai2, b_ai2 = ask_ai("AI-2", oid, "Where is my rider?", che_cust["token"])
+            self.record("M7-02", "M7", "Live AI support answers 'Where is my rider?' grounded in ETA", "200 AI_TOOL_CALLS with numeric eta_minutes", lambda: (
                 st_ai2 == 200 and isinstance(b_ai2, dict) and b_ai2.get("eta_minutes") is not None and b_ai2.get("eta_minutes") >= 0 and b_ai2.get("source") == "AI_TOOL_CALLS",
                 st_ai2,
                 f"source={b_ai2.get('source')}, tools={b_ai2.get('tools_used')}, eta={b_ai2.get('eta_minutes')}, answer={str(b_ai2.get('answer',''))[:160]}",
                 "",
             ))
 
-            # Deliver order -> check delivered SSE event & stream close
+            # Deliver order -> wait up to 4.0s for actual 'delivered' SSE event before disconnecting
             self.request("POST", f"/api/orders/{oid}/status", {"status": "DELIVERED"}, token=che_rider["token"])
-            time.sleep(1.5)
+            deliv_deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < deliv_deadline:
+                if any(e["event"] == "delivered" for e in sse_events):
+                    break
+                time.sleep(0.2)
             sse_stop.set()
             t_sse.join(timeout=3.0)
 
@@ -982,23 +993,78 @@ class ProductionE2ERunner:
                 "",
             ))
 
+            # M5-05: Clean SSE reconnection receives fresh DELIVERED snapshot
+            def test_reconnect():
+                conn = http.client.HTTPSConnection(self.host, self.port, timeout=10)
+                conn.request("GET", f"/api/orders/{oid}/track", headers={"Authorization": f"Bearer {che_cust['token']}", "Accept": "text/event-stream"})
+                resp = conn.getresponse()
+                lines_r = []
+                for _ in range(4):
+                    lb = resp.fp.readline()
+                    if not lb:
+                        break
+                    lines_r.append(lb.decode("utf-8", errors="replace").strip())
+                conn.close()
+                joined = "\n".join(lines_r)
+                return resp.status == 200 and "snapshot" in joined and "DELIVERED" in joined, resp.status, joined[:160], ""
+            self.record("M5-05", "M5", "SSE reconnection returns fresh DELIVERED snapshot", "200 snapshot DELIVERED", test_reconnect)
+
+            # M5-06: Cancelled terminal SSE event
+            st_oc, oc_b, _, _ = self.request("POST", "/api/orders", {"restaurant_id": che_rest["profile_id"], "total": 110.0, "delivery_lat": 13.095, "delivery_lng": 80.285}, token=che_cust["token"], headers={"Idempotency-Key": f"ssecanc-{self.run_tag}"})
+            oc_id = oc_b["id"]
+            canc_events = []
+            canc_stop = threading.Event()
+            def canc_reader():
+                conn = http.client.HTTPSConnection(self.host, self.port, timeout=15)
+                conn.request("GET", f"/api/orders/{oc_id}/track", headers={"Authorization": f"Bearer {che_cust['token']}", "Accept": "text/event-stream"})
+                resp = conn.getresponse()
+                if getattr(resp.fp, "raw", None) and getattr(resp.fp.raw, "_sock", None):
+                    resp.fp.raw._sock.settimeout(1.0)
+                ce = "message"
+                while not canc_stop.is_set():
+                    try:
+                        lb = resp.fp.readline()
+                    except (TimeoutError, socket.timeout):
+                        continue
+                    except OSError:
+                        break
+                    if not lb:
+                        break
+                    ln = lb.decode("utf-8", errors="replace").strip()
+                    if ln.startswith("event:"):
+                        ce = ln[6:].strip()
+                    elif ln == "" and ce != "message":
+                        canc_events.append(ce)
+                        ce = "message"
+                conn.close()
+            tc = threading.Thread(target=canc_reader, daemon=True)
+            tc.start()
+            time.sleep(1.2)
+            self.request("POST", f"/api/orders/{oc_id}/status", {"status": "CANCELLED"}, token=che_cust["token"])
+            c_dl = time.perf_counter() + 4.0
+            while time.perf_counter() < c_dl and "cancelled" not in canc_events:
+                time.sleep(0.2)
+            canc_stop.set()
+            tc.join(timeout=2.0)
+            self.record("M5-06", "M5", "SSE emits cancelled terminal event on cancellation", "cancelled event received", lambda: ("cancelled" in canc_events, 200, f"events={canc_events}", ""))
+
             # Delivered AI
             st_ai3, b_ai3 = ask_ai("AI-3", oid, "Has my order been delivered?", che_cust["token"])
-            self.record("M7-03", "M7", "AI support on DELIVERED order reports DELIVERED & eta_minutes=0", "200 DELIVERED eta=0", lambda: (
-                st_ai3 == 200 and b_ai3.get("status") == "DELIVERED" and b_ai3.get("eta_minutes") == 0,
-                st_ai3, f"source={b_ai3.get('source')}, eta={b_ai3.get('eta_minutes')}, answer={str(b_ai3.get('answer',''))[:160]}", "",
+            self.record("M7-03", "M7", "AI support answers 'Has my order been delivered?' (eta=0)", "200 DELIVERED eta=0", lambda: (
+                st_ai3 == 200 and b_ai3.get("status") == "DELIVERED" and b_ai3.get("eta_minutes") == 0 and b_ai3.get("source") in ("AI_TOOL_CALLS", "FACTUAL_FALLBACK"),
+                st_ai3, f"source={b_ai3.get('source')}, tools={b_ai3.get('tools_used')}, eta={b_ai3.get('eta_minutes')}, answer={str(b_ai3.get('answer',''))[:160]}", "",
             ))
 
-        st_ai4, b_ai4 = ask_ai("AI-4", phase3_info["cancelled_with_reason_id"], "Why has my order been cancelled?", actors["cust_a"]["token"])
+        st_ai4, b_ai4 = ask_ai("AI-4", phase3_info["cancelled_with_reason_id"], "Why was my order cancelled?", actors["cust_a"]["token"])
         self.record("M7-04", "M7", "AI support surfaces recorded cancellation reason", "200 includes 'Kitchen closed early'", lambda: (
             st_ai4 == 200 and "kitchen closed early" in str(b_ai4.get("answer", "")).lower(),
-            st_ai4, f"source={b_ai4.get('source')}, answer={str(b_ai4.get('answer',''))[:180]}", "",
+            st_ai4, f"source={b_ai4.get('source')}, tools={b_ai4.get('tools_used')}, answer={str(b_ai4.get('answer',''))[:180]}", "",
         ))
 
-        st_ai5, b_ai5 = ask_ai("AI-5", phase3_info["cancelled_no_reason_id"], "Why has my order been cancelled?", actors["cust_a"]["token"])
-        self.record("M7-05", "M7", "AI support acknowledges missing cancellation reason without inventing", "200 CANCELLED without fabricated reason", lambda: (
+        st_ai5, b_ai5 = ask_ai("AI-5", phase3_info["cancelled_no_reason_id"], "Why is my order late?", actors["cust_a"]["token"])
+        self.record("M7-05", "M7", "AI support answers 'Why is my order late?' without inventing reason on cancelled order", "200 CANCELLED without fabricated reason", lambda: (
             st_ai5 == 200 and b_ai5.get("status") == "CANCELLED" and b_ai5.get("eta_minutes") is None,
-            st_ai5, f"source={b_ai5.get('source')}, answer={str(b_ai5.get('answer',''))[:180]}", "",
+            st_ai5, f"source={b_ai5.get('source')}, tools={b_ai5.get('tools_used')}, answer={str(b_ai5.get('answer',''))[:180]}", "",
         ))
 
         self.record("M7-06", "M7", "Cross-customer AI support request rejected", "403", lambda: (

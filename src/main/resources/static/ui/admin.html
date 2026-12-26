@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Admin Operations — Tomato Live</title>
+  <link rel="stylesheet" href="/ui/css/styles.css">
+  <link rel="stylesheet" href="/ui/css/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="/ui/" class="brand">
+        <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="17.5" r="11.5" fill="#E23744"/><path d="M16 6C14 3.5 11.5 3.5 9.5 5C12 6.5 14 7.5 16 7.5C18 7.5 20 6.5 22.5 5C20.5 3.5 18 3.5 16 6Z" fill="#16A34A"/></svg>
+        <span>Tomato Live</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-link" href="/ui/">Home</a>
+        <a class="nav-link active" href="/ui/admin.html">Admin</a>
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener">API Docs</a>
+        <span id="health-pill" class="health-pill"><span class="health-dot"></span><span>...</span></span>
+        <button id="logout-btn" class="btn btn-secondary btn-sm hidden" type="button">Logout</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="auth-section" class="card auth-panel">
+      <h2 style="margin:0 0 6px;">Administrator Login</h2>
+      <p style="margin:0 0 16px;color:var(--text-muted);font-size:0.86rem;">Public ADMIN registration is disabled. Sign in with a provisioned administrator account.</p>
+      <form id="auth-form">
+        <div class="form-group"><label for="auth-email">Admin Email</label><input id="auth-email" class="form-control" type="email" required></div>
+        <div class="form-group"><label for="auth-password">Password</label><input id="auth-password" class="form-control" type="password" required></div>
+        <button class="btn btn-primary" style="width:100%;" type="submit">Sign In</button>
+      </form>
+      <p id="auth-error" style="color:var(--danger);font-size:0.86rem;margin:10px 0 0;"></p>
+    </section>
+
+    <section id="dash-section" class="dash-main hidden" style="padding:24px 0 40px;">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <h3 style="margin:0;">AI Support &amp; Rate-Limit Metrics</h3>
+          <button id="refresh-metrics-btn" class="btn btn-secondary btn-sm" type="button">Refresh Metrics</button>
+        </div>
+        <div id="metrics-grid" class="kv-grid"></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 12px;">Order Inspection &amp; Delay Classification</h3>
+        <form id="inspect-form" style="display:flex;gap:8px;margin-bottom:14px;">
+          <input id="inspect-id" class="form-control" type="text" required placeholder="Order UUID">
+          <button class="btn btn-primary" type="submit">Inspect</button>
+        </form>
+        <div id="inspect-result" class="empty-state">Enter an Order UUID to view order state and operational delay classification.</div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/ui/js/admin.js"></script>
+</body>
+</html>

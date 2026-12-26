@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Customer Dashboard — Tomato Live</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="stylesheet" href="/ui/css/styles.css">
+  <link rel="stylesheet" href="/ui/css/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="/ui/" class="brand">
+        <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="17.5" r="11.5" fill="#E23744"/><path d="M16 6C14 3.5 11.5 3.5 9.5 5C12 6.5 14 7.5 16 7.5C18 7.5 20 6.5 22.5 5C20.5 3.5 18 3.5 16 6Z" fill="#16A34A"/></svg>
+        <span>Tomato Live</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-link" href="/ui/">Home</a>
+        <a class="nav-link active" href="/ui/customer.html">Customer</a>
+        <a class="nav-link" href="/ui/demo.html">Demo</a>
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener">API Docs</a>
+        <span id="health-pill" class="health-pill"><span class="health-dot"></span><span>...</span></span>
+        <button id="logout-btn" class="btn btn-secondary btn-sm hidden" type="button">Logout</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Auth Section -->
+    <section id="auth-section" class="card auth-panel">
+      <div class="tab-bar">
+        <button id="tab-login" class="tab-btn active" type="button">Customer Login</button>
+        <button id="tab-register" class="tab-btn" type="button">Register Customer</button>
+      </div>
+      <form id="auth-form">
+        <div id="reg-name-wrap" class="form-group hidden">
+          <label for="auth-name">Full Name</label>
+          <input id="auth-name" class="form-control" type="text" placeholder="Aarav Sharma">
+        </div>
+        <div class="form-group">
+          <label for="auth-email">Email</label>
+          <input id="auth-email" class="form-control" type="email" required placeholder="customer@example.com">
+        </div>
+        <div class="form-group">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" class="form-control" type="password" required minlength="6" placeholder="At least 6 characters">
+        </div>
+        <button id="auth-submit" class="btn btn-primary" style="width:100%;" type="submit">Sign In</button>
+      </form>
+      <p id="auth-error" role="alert" aria-live="polite" style="color:var(--danger);font-size:0.86rem;margin:10px 0 0;"></p>
+    </section>
+
+    <!-- Dashboard Section -->
+    <section id="dash-section" class="dash-grid hidden">
+      <aside class="dash-main">
+        <div class="card">
+          <h3 style="margin:0 0 8px;">Customer Profile</h3>
+          <div class="kv-grid">
+            <div class="kv-item"><div class="kv-label">Email</div><div id="prof-email" class="kv-val">-</div></div>
+            <div class="kv-item"><div class="kv-label">Role</div><div id="prof-role" class="kv-val">-</div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 12px;">Create Order</h3>
+          <form id="order-form">
+            <div class="form-group">
+              <label for="ord-rest-id">Restaurant UUID</label>
+              <input id="ord-rest-id" class="form-control" type="text" required placeholder="Paste restaurant UUID">
+            </div>
+            <div class="form-group">
+              <label for="ord-total">Total Amount (INR)</label>
+              <input id="ord-total" class="form-control" type="number" step="0.01" min="1" value="250.00" required>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="ord-lat">Delivery Lat</label>
+                <input id="ord-lat" class="form-control" type="number" step="0.0001" value="18.5280" required>
+              </div>
+              <div class="form-group">
+                <label for="ord-lng">Delivery Lng</label>
+                <input id="ord-lng" class="form-control" type="number" step="0.0001" value="73.8620" required>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="ord-idem">Idempotency-Key (auto-preserved on retry)</label>
+              <div style="display:flex;gap:6px;">
+                <input id="ord-idem" class="form-control" type="text" required readonly>
+                <button id="regen-idem-btn" class="btn btn-secondary btn-sm" type="button">New Key</button>
+              </div>
+            </div>
+            <button id="create-order-btn" class="btn btn-primary" style="width:100%;" type="submit">Place Order</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 10px;">Lookup Order by ID</h3>
+          <form id="lookup-form" style="display:flex;gap:8px;">
+            <input id="lookup-id" class="form-control" type="text" required placeholder="Order UUID">
+            <button class="btn btn-secondary" type="submit">Load</button>
+          </form>
+          <div id="recent-orders" style="margin-top:10px;display:flex;flex-wrap:wrap;gap:6px;"></div>
+        </div>
+      </aside>
+
+      <div class="dash-main">
+        <div id="order-empty" class="card empty-state">
+          Place an order or load an Order UUID to view live timeline, SSE tracking, and AI support.
+        </div>
+
+        <div id="order-view" class="dash-main hidden">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+              <div>
+                <div style="font-size:0.78rem;color:var(--text-muted);">ORDER ID <button id="copy-ov-id" class="chip" type="button" style="padding:1px 7px;margin-left:4px;">Copy</button></div>
+                <div id="ov-id" style="font-weight:700;font-size:0.95rem;">-</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <span id="ov-status" class="badge">-</span>
+                <span id="ov-payment" class="badge">-</span>
+                <button id="cancel-order-btn" class="btn btn-danger btn-sm hidden" type="button">Cancel Order</button>
+                <button id="refresh-order-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+              </div>
+            </div>
+
+            <div class="kv-grid" style="margin-bottom:16px;">
+              <div class="kv-item"><div class="kv-label">Total</div><div id="ov-total" class="kv-val">-</div></div>
+              <div class="kv-item"><div class="kv-label">Assigned Rider</div><div id="ov-rider" class="kv-val">Unassigned</div></div>
+              <div class="kv-item"><div class="kv-label">Estimated ETA</div><div id="ov-eta" class="kv-val">Unavailable</div></div>
+              <div class="kv-item"><div class="kv-label">SSE Connection</div><div id="ov-sse" class="kv-val">Disconnected</div></div>
+            </div>
+
+            <div id="ov-timeline" class="timeline"></div>
+          </div>
+
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+              <h3 style="margin:0;">Live Delivery Map</h3>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <span id="map-freshness" style="font-size:0.82rem;color:var(--text-muted);">Awaiting live events</span>
+                <button id="reconnect-sse-btn" class="btn btn-secondary btn-sm" type="button">Reconnect SSE</button>
+              </div>
+            </div>
+            <div id="map" class="map-box"></div>
+            <div id="coord-fallback" style="margin-top:8px;font-size:0.84rem;color:var(--text-muted);"></div>
+          </div>
+
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <h3 style="margin:0;">AI Order Support</h3>
+              <span class="badge badge-info">Grounded Tool Calling</span>
+            </div>
+            <div class="chip-row" id="ai-chips">
+              <button class="chip" type="button" data-q="Where is my order?">Where is my order?</button>
+              <button class="chip" type="button" data-q="Why is it late?">Why is it late?</button>
+              <button class="chip" type="button" data-q="Has my rider been assigned?">Has my rider been assigned?</button>
+              <button class="chip" type="button" data-q="What is my ETA?">What is my ETA?</button>
+              <button class="chip" type="button" data-q="Has my order been delivered?">Has my order been delivered?</button>
+            </div>
+            <div id="ai-messages" class="chat-messages">
+              <div class="chat-msg bot">Ask a question about your active order. Responses are grounded in PostgreSQL &amp; Redis tool calls.</div>
+            </div>
+            <form id="ai-form" style="display:flex;gap:8px;">
+              <input id="ai-input" class="form-control" type="text" required placeholder="Ask about status, ETA, or delays...">
+              <button id="ai-send-btn" class="btn btn-primary" type="submit">Ask</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script type="module" src="/ui/js/customer.js"></script>
+</body>
+</html>

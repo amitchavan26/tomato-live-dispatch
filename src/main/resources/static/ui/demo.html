@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interactive Evaluator Demo — Tomato Live</title>
+  <link rel="stylesheet" href="/ui/css/styles.css">
+  <link rel="stylesheet" href="/ui/css/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="/ui/" class="brand">
+        <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="17.5" r="11.5" fill="#E23744"/><path d="M16 6C14 3.5 11.5 3.5 9.5 5C12 6.5 14 7.5 16 7.5C18 7.5 20 6.5 22.5 5C20.5 3.5 18 3.5 16 6Z" fill="#16A34A"/></svg>
+        <span>Tomato Live</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-link" href="/ui/">Home</a>
+        <a class="nav-link active" href="/ui/demo.html">Interactive Demo</a>
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener">API Docs</a>
+        <span id="health-pill" class="health-pill"><span class="health-dot"></span><span>...</span></span>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container" style="padding:24px 0 40px;">
+    <div class="card" style="margin-bottom:20px;">
+      <h2 style="margin:0 0 6px;">Interactive API Walkthrough</h2>
+      <p style="margin:0 0 10px;color:var(--text-muted);font-size:0.92rem;">
+        Guided end-to-end demonstration using <code>POST /api/eval/actors</code> (requires <code>EVAL_MODE=true</code>).
+        No passwords, JWTs, or webhook secrets are stored in URLs or rendered in logs.
+      </p>
+      <p style="margin:0 0 14px;color:var(--text-muted);font-size:0.84rem;">
+        Flow: Provision actors → Create order (<code>PLACED</code>) → Send signed webhook (<code>SUCCEEDED</code>) → Accept → Mark <code>READY</code> → Ping rider → Accept offer → Track SSE → <code>PICKED_UP</code> → <code>DELIVERED</code> → Ask AI Support.
+      </p>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+        <button id="btn-seed" class="btn btn-primary" type="button">1. Provision Evaluation Actors</button>
+        <button id="btn-create-order" class="btn btn-secondary" type="button" disabled>2. Create Order (Customer)</button>
+        <button id="btn-refresh-order" class="btn btn-secondary" type="button" disabled>Refresh Order</button>
+        <button id="btn-accept" class="btn btn-secondary" type="button" disabled>3. Accept Paid Order (Restaurant)</button>
+        <button id="btn-ready" class="btn btn-secondary" type="button" disabled>4. Mark READY (Restaurant)</button>
+        <button id="btn-ping" class="btn btn-secondary" type="button" disabled>5. Ping Rider Location</button>
+        <button id="btn-poll-accept" class="btn btn-secondary" type="button" disabled>6. Poll &amp; Accept Offer (Rider)</button>
+        <button id="btn-pickup" class="btn btn-secondary" type="button" disabled>7. PICKED_UP</button>
+        <button id="btn-deliver" class="btn btn-success" type="button" disabled>8. DELIVERED</button>
+        <button id="btn-ai" class="btn btn-secondary" type="button" disabled>9. Ask AI Support</button>
+      </div>
+    </div>
+
+    <div class="dash-grid" style="padding-top:0;">
+      <div class="dash-main">
+        <div class="card">
+          <h3 style="margin:0 0 10px;">Live Order State &amp; Actor IDs</h3>
+          <div class="kv-grid">
+            <div class="kv-item"><div class="kv-label">Order ID <button class="chip" id="copy-oid" type="button" style="padding:1px 7px;margin-left:4px;">Copy</button></div><div id="d-oid" class="kv-val">-</div></div>
+            <div class="kv-item"><div class="kv-label">Order Status</div><div id="d-status" class="kv-val">-</div></div>
+            <div class="kv-item"><div class="kv-label">Payment Status</div><div id="d-pay" class="kv-val">-</div></div>
+            <div class="kv-item"><div class="kv-label">Assigned Rider</div><div id="d-rider" class="kv-val">Unassigned</div></div>
+            <div class="kv-item"><div class="kv-label">Restaurant ID <button class="chip" id="copy-rest" type="button" style="padding:1px 7px;margin-left:4px;">Copy</button></div><div id="d-rest-id" class="kv-val">-</div></div>
+            <div class="kv-item"><div class="kv-label">Rider ID <button class="chip" id="copy-rider" type="button" style="padding:1px 7px;margin-left:4px;">Copy</button></div><div id="d-rider-id" class="kv-val">-</div></div>
+            <div class="kv-item"><div class="kv-label">SSE ETA</div><div id="d-eta" class="kv-val">-</div></div>
+            <div class="kv-item"><div class="kv-label">SSE Stream</div><div id="d-sse" class="kv-val">Idle</div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 8px;">Signed Payment Webhook Step</h3>
+          <p style="margin:0 0 8px;color:var(--text-muted);font-size:0.86rem;">
+            For security, <code>PAYMENT_WEBHOOK_SECRET</code> is never embedded in frontend code. After creating an order,
+            run the external signer against this order ID and click <strong>Refresh Order</strong>:
+          </p>
+          <pre id="d-webhook-cmd" style="background:#0F172A;color:#E2E8F0;padding:10px;border-radius:8px;font-size:0.78rem;overflow-x:auto;margin:0;">Create an order first to generate the exact webhook command.</pre>
+        </div>
+      </div>
+
+      <div class="dash-main">
+        <div class="card">
+          <h3 style="margin:0 0 10px;">Sanitized API &amp; SSE Event Log</h3>
+          <div id="d-logs" class="log-list"><div class="log-entry">Ready. Click "1. Provision Evaluation Actors" to begin.</div></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="/ui/js/demo.js"></script>
+</body>
+</html>

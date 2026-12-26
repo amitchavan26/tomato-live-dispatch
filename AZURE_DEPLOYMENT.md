@@ -88,7 +88,10 @@ Edit `.env.azure` (`nano .env.azure`) and set real values for:
 - `POSTGRES_PASSWORD`
 - `JWT_SECRET`
 - `PAYMENT_WEBHOOK_SECRET`
-- `AI_API_KEY` (and `AI_MODEL=gemini-3.5-flash-lite`)
+- `AI_ENABLED=true`
+- `AI_BASE_URL=https://openrouter.ai/api/v1` (OpenRouter is used in Azure East Asia production because Gemini is region-restricted there)
+- `AI_MODEL=openrouter/free`
+- `AI_API_KEY` (your OpenRouter API key)
 - `EVAL_MODE=true` (for competition evaluation)
 
 ---

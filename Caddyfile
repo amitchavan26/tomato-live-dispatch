@@ -1,7 +1,7 @@
 {$APP_DOMAIN} {
-	# Redirect root URL to Swagger UI
+	# Redirect root URL to Tomato Live UI
 	@root path /
-	redir @root /docs 302
+	redir @root /ui/ 302
 
 	# SSE streaming endpoint: disable response buffering and keep long-lived connections open
 	@sse path /api/orders/*/track

@@ -56,7 +56,11 @@ services:
       - tomato_internal
     stop_grace_period: 25s
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/health || exit 1"]
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null http://localhost:8080/health || exit 1",
+        ]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -85,7 +89,11 @@ services:
     networks:
       - tomato_internal
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1"]
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1",
+        ]
       interval: 15s
       timeout: 5s
       retries: 5

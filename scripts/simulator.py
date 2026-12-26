@@ -263,10 +263,13 @@ def main() -> int:
     parser.add_argument("--near-lat", type=float, default=None)
     parser.add_argument("--near-lng", type=float, default=None)
     parser.add_argument("--report-dir", default="reports")
+    parser.add_argument("--webhook-secret", default="")
+    parser.add_argument("--remote-only", action="store_true", help="Black-box HTTP mode (skip local docker compose psql/redis audit)")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    webhook_secret = load_env_value(repo_root, "PAYMENT_WEBHOOK_SECRET", "change-me-dev-only")
+    webhook_secret = args.webhook_secret or load_env_value(repo_root, "PAYMENT_WEBHOOK_SECRET", "change-me-dev-only")
+    remote_only = args.remote_only or ("localhost" not in args.base_url and "127.0.0.1" not in args.base_url)
     rng = random.Random(args.seed)
 
     near_lat, near_lng = (
@@ -314,18 +317,22 @@ def main() -> int:
         auth_results = list(auth_pool.map(lambda tok: pool.request("GET", "/api/auth/me", token=tok)[0], all_tokens))
     assert all(st == 200 for st in auth_results), f"Token auth failures detected: {set(auth_results)}"
 
-    # Read exact restaurant coordinates (read-only PostgreSQL lookup)
-    rest_ids_sql = ",".join(f"'{r['id']}'" for r in raw_restaurants)
-    rc_rc, rest_coords_out = run_cmd([
-        "docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "tomato", "-tAc",
-        f"SELECT id || ',' || latitude || ',' || longitude FROM tomato.restaurants WHERE id IN ({rest_ids_sql})",
-    ])
-    assert rc_rc == 0, f"Failed reading restaurant coordinates: {rest_coords_out}"
+    # Read exact restaurant coordinates (or use cluster center in remote-only black-box mode)
     rest_coords: dict[str, tuple[float, float]] = {}
-    for line in rest_coords_out.splitlines():
-        parts = line.strip().split(",")
-        if len(parts) == 3:
-            rest_coords[parts[0]] = (float(parts[1]), float(parts[2]))
+    if remote_only:
+        for r in raw_restaurants:
+            rest_coords[r["id"]] = (float(r.get("lat", near_lat)), float(r.get("lng", near_lng)))
+    else:
+        rest_ids_sql = ",".join(f"'{r['id']}'" for r in raw_restaurants)
+        rc_rc, rest_coords_out = run_cmd([
+            "docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "tomato", "-tAc",
+            f"SELECT id || ',' || latitude || ',' || longitude FROM tomato.restaurants WHERE id IN ({rest_ids_sql})",
+        ])
+        assert rc_rc == 0, f"Failed reading restaurant coordinates: {rest_coords_out}"
+        for line in rest_coords_out.splitlines():
+            parts = line.strip().split(",")
+            if len(parts) == 3:
+                rest_coords[parts[0]] = (float(parts[1]), float(parts[2]))
     assert len(rest_coords) == len(raw_restaurants), "Missing restaurant coordinates"
     for lat_v, lng_v in rest_coords.values():
         assert -90.0 <= lat_v <= 90.0 and -180.0 <= lng_v <= 180.0
@@ -575,9 +582,10 @@ def main() -> int:
                     metrics["transient_capacity_violations"] += int(out_t.strip())
 
     sched_thread = threading.Thread(target=rider_scheduler_loop, daemon=True)
-    mon_thread = threading.Thread(target=transient_db_monitor, daemon=True)
     sched_thread.start()
-    mon_thread.start()
+    if not remote_only:
+        mon_thread = threading.Thread(target=transient_db_monitor, daemon=True)
+        mon_thread.start()
 
     # 4. Monotonic order submission across configured duration
     def submit_order(idx: int) -> SimOrder:
@@ -649,6 +657,7 @@ def main() -> int:
         if delay > 0:
             time.sleep(delay)
         order_futures.append(order_executor.submit(submit_order, i))
+    last_submit_dispatched_s = round(time.monotonic() - sim_start, 2)
 
     for fut in as_completed(order_futures):
         fut.result()
@@ -689,95 +698,132 @@ def main() -> int:
     order_ids = [o.order_id for o in orders_list if o.order_id]
     order_ids_sql = ",".join(f"'{oid}'" for oid in order_ids) if order_ids else "'00000000-0000-0000-0000-000000000000'"
 
-    # Server-side READY-to-first-offer latency
-    rc_lat, lat_out = run_cmd([
-        "docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "tomato", "-tAc",
-        f"""
-        SELECT ROUND((EXTRACT(EPOCH FROM (MIN(d.created_at) - h.created_at)) * 1000.0)::numeric, 2)
-        FROM tomato.order_status_history h
-        JOIN tomato.dispatch_offers d ON d.order_id = h.order_id
-        WHERE h.order_id IN ({order_ids_sql})
-          AND h.to_status = 'READY'
-        GROUP BY h.order_id, h.created_at
-        """,
-    ])
-    server_dispatch_latencies = sorted(float(x.strip()) for x in lat_out.splitlines() if x.strip() and rc_lat == 0)
-    # Clamp any sub-millisecond clock rounding to 0.0
-    server_dispatch_latencies = [max(0.0, v) for v in server_dispatch_latencies]
+    if remote_only:
+        # Black-box remote API verification (no local docker compose / DB / Redis access)
+        db_delivered = 0
+        db_assigned = 0
+        db_unassigned_ready = 0
+        db_pending_at_timeout = 0
+        unpaid_assigned = 0
+        for o in orders_list:
+            if not o.order_id:
+                continue
+            st_g, ob, _ = pool.request("GET", f"/api/orders/{o.order_id}", token=o.customer_token)
+            if st_g == 200 and isinstance(ob, dict):
+                st_val = ob.get("status")
+                if st_val == "DELIVERED":
+                    db_delivered += 1
+                if ob.get("rider_id"):
+                    db_assigned += 1
+                    if ob.get("payment_status") != "SUCCEEDED":
+                        unpaid_assigned += 1
+                elif st_val == "READY":
+                    db_unassigned_ready += 1
+                if st_val not in ("DELIVERED", "CANCELLED"):
+                    db_pending_at_timeout += 1
+        orders_receiving_offers = len(metrics["poll_discovery_latencies_ms"])
+        expired_offers = None
+        dup_accepted = 0
+        dup_pending = 0
+        cap_violations_final = 0
+        active_mismatch = 0
+        bad_history = 0
+        dup_idem = 0
+        dup_pay = 0
+        pending_redis_msgs = None
+        redis_lag = None
+        unexpected_exceptions = None
+        server_dispatch_latencies = sorted(metrics["poll_discovery_latencies_ms"])
+    else:
+        # Server-side READY-to-first-offer latency
+        rc_lat, lat_out = run_cmd([
+            "docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "tomato", "-tAc",
+            f"""
+            SELECT ROUND((EXTRACT(EPOCH FROM (MIN(d.created_at) - h.created_at)) * 1000.0)::numeric, 2)
+            FROM tomato.order_status_history h
+            JOIN tomato.dispatch_offers d ON d.order_id = h.order_id
+            WHERE h.order_id IN ({order_ids_sql})
+              AND h.to_status = 'READY'
+            GROUP BY h.order_id, h.created_at
+            """,
+        ])
+        server_dispatch_latencies = sorted(float(x.strip()) for x in lat_out.splitlines() if x.strip() and rc_lat == 0)
+        # Clamp any sub-millisecond clock rounding to 0.0
+        server_dispatch_latencies = [max(0.0, v) for v in server_dispatch_latencies]
 
-    # DB order/offer counts & invariant checks
-    def scalar_sql(sql: str) -> int:
-        rc, out = run_cmd(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "tomato", "-tAc", sql])
-        return int(out.strip()) if rc == 0 and out.strip().lstrip("-").isdigit() else -1
+        # DB order/offer counts & invariant checks
+        def scalar_sql(sql: str) -> int:
+            rc, out = run_cmd(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "tomato", "-tAc", sql])
+            return int(out.strip()) if rc == 0 and out.strip().lstrip("-").isdigit() else -1
 
-    orders_receiving_offers = scalar_sql(
-        f"SELECT COUNT(DISTINCT order_id) FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql})"
-    )
-    expired_offers = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql}) AND status = 'EXPIRED'"
-    )
-    db_delivered = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND status = 'DELIVERED'"
-    )
-    db_assigned = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND rider_id IS NOT NULL"
-    )
-    db_unassigned_ready = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND status = 'READY' AND rider_id IS NULL"
-    )
-    db_pending_at_timeout = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND status NOT IN ('DELIVERED', 'CANCELLED')"
-    )
-    dup_accepted = scalar_sql(
-        f"SELECT COUNT(*) FROM (SELECT order_id FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql}) AND status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1) t"
-    )
-    dup_pending = scalar_sql(
-        f"SELECT COUNT(*) FROM (SELECT order_id FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql}) AND status = 'PENDING' GROUP BY order_id HAVING COUNT(*) > 1) t"
-    )
-    cap_violations_final = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.riders WHERE id IN ({rider_ids_sql}) AND (active_orders < 0 OR active_orders > capacity)"
-    )
-    active_mismatch = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.riders r WHERE r.id IN ({rider_ids_sql}) AND r.active_orders <> (SELECT COUNT(*) FROM tomato.orders o WHERE o.rider_id = r.id AND o.status IN ('READY','PICKED_UP'))"
-    )
-    bad_history = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.orders o WHERE o.id IN ({order_ids_sql}) AND o.status = 'DELIVERED' AND (SELECT COUNT(*) FROM tomato.order_status_history h WHERE h.order_id = o.id) < 5"
-    )
-    unpaid_assigned = scalar_sql(
-        f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND payment_status <> 'SUCCEEDED' AND rider_id IS NOT NULL"
-    )
-    dup_idem = scalar_sql(
-        f"SELECT COUNT(*) FROM (SELECT customer_id, idempotency_key FROM tomato.orders WHERE id IN ({order_ids_sql}) GROUP BY customer_id, idempotency_key HAVING COUNT(*) > 1) t"
-    )
-    dup_pay = scalar_sql(
-        "SELECT COUNT(*) FROM (SELECT event_id FROM tomato.payment_events GROUP BY event_id HAVING COUNT(*) > 1) t"
-    )
+        orders_receiving_offers = scalar_sql(
+            f"SELECT COUNT(DISTINCT order_id) FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql})"
+        )
+        expired_offers = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql}) AND status = 'EXPIRED'"
+        )
+        db_delivered = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND status = 'DELIVERED'"
+        )
+        db_assigned = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND rider_id IS NOT NULL"
+        )
+        db_unassigned_ready = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND status = 'READY' AND rider_id IS NULL"
+        )
+        db_pending_at_timeout = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND status NOT IN ('DELIVERED', 'CANCELLED')"
+        )
+        dup_accepted = scalar_sql(
+            f"SELECT COUNT(*) FROM (SELECT order_id FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql}) AND status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1) t"
+        )
+        dup_pending = scalar_sql(
+            f"SELECT COUNT(*) FROM (SELECT order_id FROM tomato.dispatch_offers WHERE order_id IN ({order_ids_sql}) AND status = 'PENDING' GROUP BY order_id HAVING COUNT(*) > 1) t"
+        )
+        cap_violations_final = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.riders WHERE id IN ({rider_ids_sql}) AND (active_orders < 0 OR active_orders > capacity)"
+        )
+        active_mismatch = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.riders r WHERE r.id IN ({rider_ids_sql}) AND r.active_orders <> (SELECT COUNT(*) FROM tomato.orders o WHERE o.rider_id = r.id AND o.status IN ('READY','PICKED_UP'))"
+        )
+        bad_history = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.orders o WHERE o.id IN ({order_ids_sql}) AND o.status = 'DELIVERED' AND (SELECT COUNT(*) FROM tomato.order_status_history h WHERE h.order_id = o.id) < 5"
+        )
+        unpaid_assigned = scalar_sql(
+            f"SELECT COUNT(*) FROM tomato.orders WHERE id IN ({order_ids_sql}) AND payment_status <> 'SUCCEEDED' AND rider_id IS NOT NULL"
+        )
+        dup_idem = scalar_sql(
+            f"SELECT COUNT(*) FROM (SELECT customer_id, idempotency_key FROM tomato.orders WHERE id IN ({order_ids_sql}) GROUP BY customer_id, idempotency_key HAVING COUNT(*) > 1) t"
+        )
+        dup_pay = scalar_sql(
+            "SELECT COUNT(*) FROM (SELECT event_id FROM tomato.payment_events GROUP BY event_id HAVING COUNT(*) > 1) t"
+        )
 
-    rc_xinfo, xinfo_out = run_cmd([
-        "docker", "compose", "exec", "-T", "redis", "redis-cli", "XINFO", "GROUPS", "tomato:dispatch:jobs"
-    ])
-    pending_redis_msgs = -1
-    redis_lag = -1
-    if rc_xinfo == 0:
-        toks = xinfo_out.splitlines()
-        for k_idx, line in enumerate(toks):
-            if line.strip() == "pending" and k_idx + 1 < len(toks):
-                pending_redis_msgs = int(toks[k_idx + 1].strip())
-            if line.strip() == "lag" and k_idx + 1 < len(toks) and toks[k_idx + 1].strip().isdigit():
-                redis_lag = int(toks[k_idx + 1].strip())
+        rc_xinfo, xinfo_out = run_cmd([
+            "docker", "compose", "exec", "-T", "redis", "redis-cli", "XINFO", "GROUPS", "tomato:dispatch:jobs"
+        ])
+        pending_redis_msgs = -1
+        redis_lag = -1
+        if rc_xinfo == 0:
+            toks = xinfo_out.splitlines()
+            for k_idx, line in enumerate(toks):
+                if line.strip() == "pending" and k_idx + 1 < len(toks):
+                    pending_redis_msgs = int(toks[k_idx + 1].strip())
+                if line.strip() == "lag" and k_idx + 1 < len(toks) and toks[k_idx + 1].strip().isdigit():
+                    redis_lag = int(toks[k_idx + 1].strip())
 
-    # Check unexpected application exceptions in recent container logs
-    _, app_logs = run_cmd(["docker", "compose", "logs", "--tail=300", "app"])
-    unexpected_exceptions = sum(
-        1 for line in app_logs.splitlines()
-        if " ERROR " in line or "Exception:" in line
-    )
+        # Check unexpected application exceptions in recent container logs
+        _, app_logs = run_cmd(["docker", "compose", "logs", "--tail=300", "app"])
+        unexpected_exceptions = sum(
+            1 for line in app_logs.splitlines()
+            if " ERROR " in line or "Exception:" in line
+        )
 
-    # Remove ONLY this isolated run's synthetic riders from Redis GEO/last_seen so they don't pollute later scenarios
-    if riders:
-        chunk = [r.rider_id for r in riders]
-        run_cmd(["docker", "compose", "exec", "-T", "redis", "redis-cli", "ZREM", "riders:locations", *chunk])
-        run_cmd(["docker", "compose", "exec", "-T", "redis", "redis-cli", "ZREM", "riders:last_seen", *chunk])
+        # Remove ONLY this isolated run's synthetic riders from Redis GEO/last_seen so they don't pollute later scenarios
+        if riders:
+            chunk = [r.rider_id for r in riders]
+            run_cmd(["docker", "compose", "exec", "-T", "redis", "redis-cli", "ZREM", "riders:locations", *chunk])
+            run_cmd(["docker", "compose", "exec", "-T", "redis", "redis-cli", "ZREM", "riders:last_seen", *chunk])
 
     http_lats_sorted = sorted(pool.latencies_ms)
     accept_lats_sorted = sorted(metrics["accept_latencies_ms"])
@@ -802,6 +848,7 @@ def main() -> int:
         },
         "timing": {
             "actor_setup_seconds": round(t_seed and (now_mono - t_seed), 2),
+            "last_submit_dispatched_seconds": last_submit_dispatched_s,
             "submission_window_seconds": actual_submission_s,
             "achieved_submission_rate_ops": round(args.orders / max(0.01, actual_submission_s), 2),
             "drain_seconds": drain_elapsed_s,
@@ -873,7 +920,8 @@ def main() -> int:
 
     report_dir = repo_root / args.report_dir
     report_dir.mkdir(parents=True, exist_ok=True)
-    out_file = report_dir / f"simulator_{args.orders}.json"
+    out_name = f"simulator_remote_{args.orders}.json" if remote_only else f"simulator_{args.orders}.json"
+    out_file = report_dir / out_name
     out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print(

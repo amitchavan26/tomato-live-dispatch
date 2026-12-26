@@ -3,6 +3,12 @@
 ## Overview
 Backend service for the Tomato Live platform, handling authentication, order management, payment webhooks, rider location ingestion, asynchronous rider dispatch, real-time SSE tracking with dynamic ETA, and grounded AI customer support.
 
+## Live Production Deployment (Azure)
+- **Web Demo UI**: `https://tomato-live-amit26.eastasia.cloudapp.azure.com/ui/` (`GET /` redirects to `/ui/`)
+- **Swagger UI**: `https://tomato-live-amit26.eastasia.cloudapp.azure.com/docs`
+- **OpenAPI Spec**: `https://tomato-live-amit26.eastasia.cloudapp.azure.com/v3/api-docs`
+- **Health Check**: `https://tomato-live-amit26.eastasia.cloudapp.azure.com/health`
+
 ## Technology Stack
 - **Java 21** with **Spring Boot 4.1.3**
 - **Spring Web**, **Spring Security**, **Spring Data JPA**, **Spring Data Redis**, **Jakarta Bean Validation**
@@ -278,8 +284,24 @@ python scripts/simulator.py --riders 100 --orders 300 --duration 120
 ```
 
 ## Performance & Deployment Readiness
-- **G2 & 300-Order Stress Results**: See [PERFORMANCE_REPORT.md](reports/PERFORMANCE_REPORT.md). With optimizations and Redis rate limiting enabled, 300 orders / 100 riders over 120s completed `300/300` deliveries (`42,709` requests at `228.89 RPS`, server dispatch `avg=14.81 ms`, `p95=35.59 ms`, `p99=58.06 ms`, `0` duplicates, `0` capacity violations, `0` 5xx).
+- **Production Verification & 300-Order Competition Results**: See [docs/PRODUCTION_VERIFICATION.md](docs/PRODUCTION_VERIFICATION.md). On the live Azure `Standard_B2ats_v2` deployment (887 MiB RAM + external Azure PostgreSQL B1ms + Redis 7), Stages A–F delivered `685/685` orders (`300/300` in Stage F over 122.75s + 51.25s drain at `220.79 RPS`, client dispatch `avg=244.07 ms`, `p95=435.59 ms`, `0` `4xx`/`429`/`5xx`, `0` duplicates, `0` capacity violations).
+- **Active Production AI Provider**: `AI_BASE_URL=https://openrouter.ai/api/v1` with `AI_MODEL=openrouter/free` (switched from Gemini because Gemini does not support the Azure East Asia deployment region).
+- **Known Limitations**:
+  - Single-instance in-memory SSE registry (`SseEmitter` fan-out requires Redis Pub/Sub for multi-instance horizontal scaling).
+  - Haversine straight-line ETA estimate (no live road/traffic routing).
+  - `openrouter/free` quota/model routing can fall back to `FACTUAL_FALLBACK` under rate limits or ungrounded responses.
+  - `ADMIN_SEED_ENABLED=false` in production; no public admin registration.
 - **Cloud & Azure Deployment**: See [AZURE_DEPLOYMENT.md](AZURE_DEPLOYMENT.md), [docker-compose.azure.yml](docker-compose.azure.yml), [DEPLOYMENT.md](DEPLOYMENT.md), and [docker-compose.prod.yml](docker-compose.prod.yml) for `PORT`, PostgreSQL TLS `verify-full`, `REDIS_URL`/`REDIS_SSL`, `HEALTHCHECK`, Caddy HTTPS, and single-instance SSE proxy instructions.
+
+## Optional Web Demo Interface (`/ui/`)
+A lightweight, dependency-free HTML5/CSS3/vanilla-JS interface is served directly by Spring Boot at `/ui/` to demonstrate the backend APIs without introducing a Node.js runtime or separate frontend container:
+- **Landing & Evaluator Quickstart** (`/ui/`): Live `/health` indicator, 4 role portals, and Swagger `/docs` link.
+- **Interactive Walkthrough** (`/ui/demo.html`): Provisions isolated actors via `POST /api/eval/actors`, creates orders, displays the external `scripts/mock_payment.py` command (never embedding `PAYMENT_WEBHOOK_SECRET`), runs kitchen/rider steps, streams SSE, and queries AI support.
+- **Role Dashboards**: [Customer](src/main/resources/static/ui/customer.html) (idempotent order creation, timeline, Leaflet SSE map, AI chat), [Restaurant](src/main/resources/static/ui/restaurant.html), [Rider](src/main/resources/static/ui/rider.html) (5s GPS pings + offer countdown), and [Admin](src/main/resources/static/ui/admin.html) (login-only metrics & delay diagnostics).
+
+| Landing Page | Interactive Demo | Live Map & AI Support |
+|---|---|---|
+| ![Landing Page](docs/screenshots/landing-desktop.png) | ![Interactive Demo](docs/screenshots/interactive-demo.png) | ![Live Map](docs/screenshots/live-tracking-map.png) |
 
 ## Feature Status
 
@@ -303,3 +325,4 @@ python scripts/simulator.py --riders 100 --orders 300 --duration 120
 | 2026-12-23 | Code review fixes, V2 migration, M2 order state machine, M6 signed webhook, M3 Redis rider locations, tests & docs | Antigravity |
 | 2026-12-24 | Review fixes (409 webhook replay, atomic Redis stale cleanup, auth ordering, prod eval flag), V3 migration, M4 Redis Streams dispatch engine, G1 concurrency & load tests | Antigravity |
 | 2026-12-25 | M5 SSE + ETA, M7 Gemini tool calling, AI accuracy & concurrency/RPM protection, G2 simulator & 300-order stress tests, Phase 9 dispatch optimizations, Redis API rate limiting, cloud deployment prep & docs | Antigravity |
+| 2026-12-26 | Azure production deployment (`Standard_B2ats_v2` + Caddy HTTPS + Azure PG TLS `verify-full`), SSE `406` fix, AI fallback diagnostics, OpenRouter production verification, full E2E (`81/84`) & Stages A–F (`300/300`) production load validation | Antigravity |
