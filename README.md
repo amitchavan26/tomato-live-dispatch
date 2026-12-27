@@ -312,6 +312,16 @@ A lightweight, dependency-free HTML5/CSS3/vanilla-JS interface is served directl
   - **Rider** (`/ui/rider.html`): Register or log in as `RIDER`, send GPS pings (`POST /api/riders/{id}/location`), accept dispatched offers, and complete `PICKED_UP` -> `DELIVERED`.
   - **Admin** (`/ui/admin.html`): Login-only portal (public `ADMIN` registration disabled) for viewing `/api/support/ops/metrics` and `/api/support/ops/orders/{id}/delay` using an owner-provisioned `ADMIN` account (`ADMIN_SEED_ENABLED=false` in production).
 
+### Test logins
+Demo-only accounts for evaluator testing on `https://tomato-live-amit26.eastasia.cloudapp.azure.com` (never use personal or production-secret passwords):
+
+| Role | Email | Password |
+|---|---|---|
+| `CUSTOMER` | `demo-customer@tomatolive.test` | `DemoCust#2026!` |
+| `RESTAURANT` | `demo-restaurant@tomatolive.test` | `DemoRest#2026!` |
+| `RIDER` | `demo-rider@tomatolive.test` | `DemoRider#2026!` |
+| `ADMIN` | `demo-admin@tomatolive.test` | `DemoAdmin#2026!` |
+
 | Landing Page | Interactive Demo | Live Map & AI Support |
 |---|---|---|
 | ![Landing Page](docs/screenshots/landing-desktop.png) | ![Interactive Demo](docs/screenshots/interactive-demo.png) | ![Live Map](docs/screenshots/live-tracking-map.png) |
@@ -340,3 +350,4 @@ A lightweight, dependency-free HTML5/CSS3/vanilla-JS interface is served directl
 | 2026-12-25 | M5 SSE + ETA, M7 Gemini tool calling, AI accuracy & concurrency/RPM protection, G2 simulator & 300-order stress tests, Phase 9 dispatch optimizations, Redis API rate limiting, cloud deployment prep & docs | Antigravity |
 | 2026-12-26 | V4 AI ETA & deduplication release (`085c7b9`), Azure V4 deployment, `91/91` Maven, `82/84` prod E2E, `25/25` V4 load regression, 4-role browser verification & V4 reports | Antigravity |
 | 2026-12-27 | Final V4 operational verification (`--mode admin` `6/6` + manual browser admin login + `ADMIN_SEED_ENABLED=false`, `--mode ai` `2/3` `AI_TOOL_CALLS`), documentation & submission audit | Antigravity |
+| 2026-12-27 | Scheduled stale rider cleanup (`@Scheduled(fixedDelay = 10_000)`), `RATE_LIMIT_ORDERS_PER_MIN=1000`, and demo test logins | Antigravity |

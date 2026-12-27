@@ -263,10 +263,12 @@ class RiderLocationIntegrationTest extends AbstractIntegrationTest {
         assertThat(freshLatest.lat()).isCloseTo(18.5300, org.assertj.core.data.Offset.offset(0.0001));
         assertThat(freshLatest.updatedAtEpochMs()).isEqualTo(t1.toEpochMilli());
 
-        // Stale cleanup removes only staleRider and preserves freshRider
+        // Stale cleanup (explicit or background @Scheduled) removes only staleRider and preserves freshRider
         long removed = locationService.removeStaleLocations(10);
-        assertThat(removed).isEqualTo(1);
+        assertThat(removed).isBetween(0L, 1L);
         assertThat(locationService.getLatestLocation(staleRider.getId())).isEmpty();
+        assertThat(redisTemplate.opsForZSet().score(RiderLocationService.LAST_SEEN_KEY, staleRider.getId().toString())).isNull();
+        assertThat(redisTemplate.opsForGeo().position(RiderLocationService.GEO_KEY, staleRider.getId().toString())).containsExactly((org.springframework.data.geo.Point) null);
         assertThat(locationService.getLatestLocation(freshRider.getId())).isPresent();
     }
 }

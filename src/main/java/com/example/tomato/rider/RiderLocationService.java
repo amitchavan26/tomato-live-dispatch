@@ -16,6 +16,7 @@ import org.springframework.data.redis.connection.RedisGeoCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.domain.geo.GeoReference;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
@@ -66,7 +67,7 @@ public class RiderLocationService {
     private final RiderRepository riderRepository;
     private final ApplicationEventPublisher eventPublisher;
     private final double defaultSearchRadiusKm;
-    private Clock clock;
+    private volatile Clock clock;
 
     @Autowired
     public RiderLocationService(
@@ -163,6 +164,7 @@ public class RiderLocationService {
         }
     }
 
+    @Scheduled(fixedDelay = 10_000)
     public long removeStaleLocations() {
         return removeStaleLocations(100);
     }
