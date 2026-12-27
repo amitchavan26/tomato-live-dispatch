@@ -284,8 +284,17 @@ python scripts/simulator.py --riders 100 --orders 300 --duration 120
 ```
 
 ## Performance & Deployment Readiness
-- **Production Verification & 300-Order Competition Results**: See [docs/PRODUCTION_VERIFICATION.md](docs/PRODUCTION_VERIFICATION.md). On the live Azure `Standard_B2ats_v2` deployment (887 MiB RAM + external Azure PostgreSQL B1ms + Redis 7), Stages A–F delivered `685/685` orders (`300/300` in Stage F over 122.75s + 51.25s drain at `220.79 RPS`, client dispatch `avg=244.07 ms`, `p95=435.59 ms`, `0` `4xx`/`429`/`5xx`, `0` duplicates, `0` capacity violations).
-- **Active Production AI Provider**: `AI_BASE_URL=https://openrouter.ai/api/v1` with `AI_MODEL=openrouter/free` (switched from Gemini because Gemini does not support the Azure East Asia deployment region).
+- **Production Verification & Competition Results**: See [docs/PRODUCTION_VERIFICATION.md](docs/PRODUCTION_VERIFICATION.md).
+  - **Local Maven Suite (`mvn clean verify`)**: `91/91` passing integration, concurrency, and AI tool-calling tests (`0` failures, `0` skipped).
+  - **V4 Production Regression, Targeted Checks & Bounded Load**:
+    - Historical full regression (`scripts/production_e2e_test.py --mode full`): **82 PASS / 1 FAIL (`M7-01`) / 1 BLOCKED (`M1-08` prior to owner admin provisioning)**.
+    - Targeted smoke (`--mode smoke`): **15 PASS / 0 FAIL / 0 BLOCKED**.
+    - Targeted admin verification (`--mode admin`): **6 PASS / 0 FAIL / 0 BLOCKED** (`ADM-01`..`ADM-06` + manual `/ui/admin.html` browser login; `ADMIN_SEED_ENABLED=false` verified afterwards). All four roles (`CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN`) have authenticated on production.
+    - Targeted paced AI (`--mode ai` on `PICKED_UP`): **2 PASS / 1 FAIL** (`AI-01` `"Where is my order?"` and `AI-02` `"Where is my rider?"` passed with `AI_TOOL_CALLS`; `AI-03` `"Why is my order late?"` served grounded `FACTUAL_FALLBACK`).
+    - Bounded load (`25` orders / `10` riders): **25/25 delivered** (`2,750` HTTPS requests, `23.28 RPS`, `0` 5xx, `0` duplicates/capacity violations).
+  - **V3 300-Order Benchmark (Stage F)**: On Azure `Standard_B2ats_v2` (887 MiB RAM + external Azure PostgreSQL B1ms + Redis 7), Stage F delivered `300/300` orders over `120.02s` + `65.12s` drain at `227.28 RPS` (`42,078` HTTPS requests, client dispatch `avg=214.32 ms`, `p95=400.68 ms`, `0` `4xx`/`429`/`5xx`, `0` duplicates, `0` capacity violations).
+- **Active Production AI Provider**: `AI_BASE_URL=https://openrouter.ai/api/v1` with `AI_MODEL=openrouter/free` (switched from Gemini because Gemini does not support the Azure East Asia deployment region). Genuine `AI_TOOL_CALLS` verified on `PICKED_UP`, `DELIVERED`, and `CANCELLED` orders; free-tier routing variability (`429` / grounding checks) degrades safely to deterministic `FACTUAL_FALLBACK`.
+- **Owner Admin Provisioning**: `ADMIN_SEED_ENABLED=false` in production and no public `ADMIN` registration route exists. To provision one owner-controlled admin via `AdminBootstrapRunner`, temporarily set `ADMIN_SEED_ENABLED=true`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD` (min 8 chars) on startup, verify login, then set `ADMIN_SEED_ENABLED=false` and remove `ADMIN_EMAIL`/`ADMIN_PASSWORD` from the runtime environment.
 - **Known Limitations**:
   - Single-instance in-memory SSE registry (`SseEmitter` fan-out requires Redis Pub/Sub for multi-instance horizontal scaling).
   - Haversine straight-line ETA estimate (no live road/traffic routing).
@@ -297,7 +306,11 @@ python scripts/simulator.py --riders 100 --orders 300 --duration 120
 A lightweight, dependency-free HTML5/CSS3/vanilla-JS interface is served directly by Spring Boot at `/ui/` to demonstrate the backend APIs without introducing a Node.js runtime or separate frontend container:
 - **Landing & Evaluator Quickstart** (`/ui/`): Live `/health` indicator, 4 role portals, and Swagger `/docs` link.
 - **Interactive Walkthrough** (`/ui/demo.html`): Provisions isolated actors via `POST /api/eval/actors`, creates orders, displays the external `scripts/mock_payment.py` command (never embedding `PAYMENT_WEBHOOK_SECRET`), runs kitchen/rider steps, streams SSE, and queries AI support.
-- **Role Dashboards**: [Customer](src/main/resources/static/ui/customer.html) (idempotent order creation, timeline, Leaflet SSE map, AI chat), [Restaurant](src/main/resources/static/ui/restaurant.html), [Rider](src/main/resources/static/ui/rider.html) (5s GPS pings + offer countdown), and [Admin](src/main/resources/static/ui/admin.html) (login-only metrics & delay diagnostics).
+- **Role Dashboards** (all 4 roles verified on production without exposing credentials):
+  - **Customer** (`/ui/customer.html`): Register or log in as `CUSTOMER`, place idempotent orders, track live SSE status & Leaflet map coordinates, and query AI support.
+  - **Restaurant** (`/ui/restaurant.html`): Register or log in as `RESTAURANT`, inspect incoming orders, and transition paid orders through `ACCEPTED` -> `READY`.
+  - **Rider** (`/ui/rider.html`): Register or log in as `RIDER`, send GPS pings (`POST /api/riders/{id}/location`), accept dispatched offers, and complete `PICKED_UP` -> `DELIVERED`.
+  - **Admin** (`/ui/admin.html`): Login-only portal (public `ADMIN` registration disabled) for viewing `/api/support/ops/metrics` and `/api/support/ops/orders/{id}/delay` using an owner-provisioned `ADMIN` account (`ADMIN_SEED_ENABLED=false` in production).
 
 | Landing Page | Interactive Demo | Live Map & AI Support |
 |---|---|---|
@@ -325,4 +338,5 @@ A lightweight, dependency-free HTML5/CSS3/vanilla-JS interface is served directl
 | 2026-12-23 | Code review fixes, V2 migration, M2 order state machine, M6 signed webhook, M3 Redis rider locations, tests & docs | Antigravity |
 | 2026-12-24 | Review fixes (409 webhook replay, atomic Redis stale cleanup, auth ordering, prod eval flag), V3 migration, M4 Redis Streams dispatch engine, G1 concurrency & load tests | Antigravity |
 | 2026-12-25 | M5 SSE + ETA, M7 Gemini tool calling, AI accuracy & concurrency/RPM protection, G2 simulator & 300-order stress tests, Phase 9 dispatch optimizations, Redis API rate limiting, cloud deployment prep & docs | Antigravity |
-| 2026-12-26 | Azure production deployment (`Standard_B2ats_v2` + Caddy HTTPS + Azure PG TLS `verify-full`), SSE `406` fix, AI fallback diagnostics, OpenRouter production verification, full E2E (`81/84`) & Stages A–F (`300/300`) production load validation | Antigravity |
+| 2026-12-26 | V4 AI ETA & deduplication release (`085c7b9`), Azure V4 deployment, `91/91` Maven, `82/84` prod E2E, `25/25` V4 load regression, 4-role browser verification & V4 reports | Antigravity |
+| 2026-12-27 | Final V4 operational verification (`--mode admin` `6/6` + manual browser admin login + `ADMIN_SEED_ENABLED=false`, `--mode ai` `2/3` `AI_TOOL_CALLS`), documentation & submission audit | Antigravity |

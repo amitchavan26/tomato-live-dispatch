@@ -1184,6 +1184,121 @@ class ProductionE2ERunner:
         self.record("SMK-14", "M2", "DELIVERED", "200 DELIVERED", lambda: (lambda st, b, _, __: (st == 200 and b.get("status") == "DELIVERED", st, str(b.get("status")), ""))(*self.request("POST", f"/api/orders/{oid}/status", {"status": "DELIVERED"}, token=rider["token"])))
         self.record("SMK-15", "M7", "Customer support verification", "200 DELIVERED", lambda: (lambda st, b, _, __: (st == 200 and b.get("status") == "DELIVERED", st, f"source={b.get('source')}, status={b.get('status')}", ""))(*self.request("POST", "/api/support/ask", {"order_id": oid, "question": "Has my order been delivered?"}, token=cust["token"], timeout=30.0)))
 
+    # =========================================================================
+    # TARGETED ADMIN-ONLY MODE (--mode admin)
+    # =========================================================================
+    def run_admin_mode(self) -> None:
+        print("\n=== TARGETED ADMIN VERIFICATION MODE ===")
+        ev = {}
+        st_ev, b_ev, _, _ = self.request("POST", "/api/eval/actors", {"riders": 0, "restaurants": 1, "customers": 1, "near": {"lat": 15.2993, "lng": 74.1240}})
+        ev = b_ev if isinstance(b_ev, dict) else {}
+        oid = None
+        cust_tok = None
+        if st_ev in (200, 201) and ev.get("customers") and ev.get("restaurants"):
+            cust_tok = ev["customers"][0]["token"]
+            rest_id = ev["restaurants"][0]["id"]
+            st_o, b_o, _, _ = self.request("POST", "/api/orders", {"restaurant_id": rest_id, "total": 180.0, "delivery_lat": 15.3050, "delivery_lng": 74.1300}, token=cust_tok, headers={"Idempotency-Key": f"adm-{self.run_tag}"})
+            if st_o == 201 and isinstance(b_o, dict):
+                oid = b_o.get("id")
+
+        # 5. Non-admin access rejection
+        if cust_tok and oid:
+            self.record("ADM-05", "M1", "Non-admin rejected from /api/support/ops/metrics", "403 Forbidden",
+                        lambda: (lambda st, b, _, __: (st == 403, st, str(b), ""))(*self.request("GET", "/api/support/ops/metrics", token=cust_tok)))
+            self.record("ADM-06", "M7", "Non-admin rejected from /api/support/ops/orders/{id}/delay", "403 Forbidden",
+                        lambda: (lambda st, b, _, __: (st == 403, st, str(b), ""))(*self.request("GET", f"/api/support/ops/orders/{oid}/delay", token=cust_tok)))
+        else:
+            self.blocked("ADM-05", "M1", "Non-admin rejected from /api/support/ops/metrics", "403 Forbidden", "Failed to provision synthetic order for admin rejection check")
+
+        if not (self.admin_email and self.admin_password):
+            for tid, desc in [
+                ("ADM-01", "POST /api/auth/login as ADMIN"),
+                ("ADM-02", "GET /api/auth/me verifies ADMIN role"),
+                ("ADM-03", "GET /api/support/ops/metrics"),
+                ("ADM-04", "GET /api/support/ops/orders/{id}/delay"),
+            ]:
+                self.blocked(tid, "M1", desc, "200 ADMIN", "QA_ADMIN_EMAIL / QA_ADMIN_PASSWORD not provided; ADMIN_SEED_ENABLED=false in production.")
+            return
+
+        tok = None
+        def step_login():
+            nonlocal tok
+            st, b, _, _ = self.request("POST", "/api/auth/login", {"email": self.admin_email, "password": self.admin_password})
+            tok = b.get("token") if isinstance(b, dict) else None
+            return st == 200 and bool(tok), st, f"token_received={bool(tok)}", ""
+        if not self.record("ADM-01", "M1", "POST /api/auth/login as ADMIN", "200 JWT", step_login):
+            return
+        self.record("ADM-02", "M1", "GET /api/auth/me verifies ADMIN role", "200 ADMIN",
+                    lambda: (lambda st, b, _, __: (st == 200 and b.get("role") == "ADMIN", st, f"role={b.get('role') if isinstance(b, dict) else b}", ""))(*self.request("GET", "/api/auth/me", token=tok)))
+        self.record("ADM-03", "M7", "GET /api/support/ops/metrics", "200 JSON",
+                    lambda: (lambda st, b, _, __: (st == 200 and isinstance(b, dict), st, f"keys={list(b.keys()) if isinstance(b, dict) else b}", ""))(*self.request("GET", "/api/support/ops/metrics", token=tok)))
+        if oid:
+            self.record("ADM-04", "M7", "GET /api/support/ops/orders/{id}/delay", "200 JSON",
+                        lambda: (lambda st, b, _, __: (st == 200 and isinstance(b, dict) and "delay_reason" in b, st, str(b), ""))(*self.request("GET", f"/api/support/ops/orders/{oid}/delay", token=tok)))
+        else:
+            self.blocked("ADM-04", "M7", "GET /api/support/ops/orders/{id}/delay", "200 JSON", "No synthetic order ID available")
+
+    # =========================================================================
+    # TARGETED AI-ONLY MODE (--mode ai)
+    # =========================================================================
+    def run_ai_mode(self) -> None:
+        print("\n=== TARGETED PACED AI VERIFICATION MODE ===")
+        st_ev, b_ev, _, _ = self.request("POST", "/api/eval/actors", {"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": 15.2993, "lng": 74.1240}, "rider_capacity": 2})
+        if st_ev not in (200, 201) or not isinstance(b_ev, dict):
+            self.blocked("AI-00", "M7", "Provision isolated AI test actors", "200", f"Eval actors failed: {st_ev}")
+            return
+        cust, rest, rider = b_ev["customers"][0], b_ev["restaurants"][0], b_ev["riders"][0]
+        st_o, b_o, _, _ = self.request("POST", "/api/orders", {"restaurant_id": rest["id"], "total": 260.0, "delivery_lat": 15.3050, "delivery_lng": 74.1300}, token=cust["token"], headers={"Idempotency-Key": f"ai-{self.run_tag}"})
+        oid = b_o.get("id") if st_o == 201 and isinstance(b_o, dict) else None
+        if not oid:
+            self.blocked("AI-00", "M7", "Create isolated AI test order", "201", f"Order create failed: {st_o}")
+            return
+
+        raw_p, sig_p = self.sign_webhook({"id": f"evt_ai_{self.run_tag}", "type": "payment.succeeded", "data": {"order_id": oid, "amount": 260.0}})
+        self.request("POST", "/api/payments/webhook", raw_bytes=raw_p, headers={"X-Signature": sig_p})
+        self.request("POST", f"/api/orders/{oid}/status", {"status": "ACCEPTED"}, token=rest["token"])
+        self.request("POST", f"/api/orders/{oid}/status", {"status": "READY"}, token=rest["token"])
+        self.request("POST", f"/api/riders/{rider['id']}/location", {"lat": 15.2995, "lng": 74.1242}, token=rider["token"])
+        off_id, _ = self.poll_offer_for_rider(rider["id"], rider["token"], oid, timeout_s=12.0)
+        if not off_id:
+            self.blocked("AI-00", "M7", "Assign rider for PICKED_UP AI test", "200", "Offer not received within 12s")
+            return
+        self.request("POST", f"/api/riders/{rider['id']}/offers/{off_id}/accept", token=rider["token"])
+        st_pu, _, _, _ = self.request("POST", f"/api/orders/{oid}/status", {"status": "PICKED_UP"}, token=rider["token"])
+        if st_pu != 200:
+            self.blocked("AI-00", "M7", "Transition order to PICKED_UP", "200", f"PICKED_UP failed: {st_pu}")
+            return
+
+        questions = [
+            ("AI-01", "Where is my order?"),
+            ("AI-02", "Where is my rider?"),
+            ("AI-03", "Why is my order late?"),
+        ]
+        for idx, (tid, q) in enumerate(questions):
+            if idx > 0:
+                time.sleep(3.5)
+            def ask_once(question=q):
+                t0 = time.perf_counter()
+                st, b, _, hdrs = self.request("POST", "/api/support/ask", {"order_id": oid, "question": question}, token=cust["token"], timeout=35.0)
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if not isinstance(b, dict):
+                    return False, st, f"non_json_body latency_ms={ms}", ""
+                src = b.get("source")
+                tools = b.get("tools_used") or []
+                status_val = b.get("status")
+                eta_val = b.get("eta_minutes")
+                delay_val = b.get("delay_reason")
+                rl_rem = hdrs.get("x-ratelimit-remaining") or hdrs.get("retry-after") or "n/a"
+                self.metrics["ai_calls"].append({
+                    "id": tid, "question": question, "http_status": st,
+                    "source": src, "tools_used": tools, "status": status_val,
+                    "eta_minutes": eta_val, "delay_reason": delay_val,
+                    "latency_ms": ms, "rate_limit_header": rl_rem,
+                })
+                ok = (st == 200 and src == "AI_TOOL_CALLS" and len(tools) >= 1 and status_val == "PICKED_UP")
+                return ok, st, f"source={src}, tools={tools}, status={status_val}, eta={eta_val}, delay={delay_val}, latency_ms={ms}", ""
+            self.record(tid, "M7", f"Paced PICKED_UP AI support: '{q}'", "200 AI_TOOL_CALLS", ask_once)
+
     def write_reports(self, out_json: Path, out_md: Path) -> None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         summary = {
@@ -1219,7 +1334,7 @@ def main() -> int:
     parser.add_argument("--base-url", default="https://tomato-live-amit26.eastasia.cloudapp.azure.com")
     parser.add_argument("--webhook-secret", default=os.environ.get("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test"))
     parser.add_argument("--skip-slow", action="store_true", help="Skip 30s timeout and 65s offline tests")
-    parser.add_argument("--mode", choices=["full", "smoke"], default="full", help="full suite or 15-step smoke mode")
+    parser.add_argument("--mode", choices=["full", "smoke", "admin", "ai"], default="full", help="full suite, 15-step smoke, admin-only, or paced ai-only mode")
     parser.add_argument("--out-json", default="")
     parser.add_argument("--out-md", default="")
     args = parser.parse_args()
@@ -1230,6 +1345,10 @@ def main() -> int:
 
     if args.mode == "smoke":
         runner.run_smoke_mode()
+    elif args.mode == "admin":
+        runner.run_admin_mode()
+    elif args.mode == "ai":
+        runner.run_ai_mode()
     else:
         runner.run_phase_0()
         actors = runner.run_phase_1_and_2()
